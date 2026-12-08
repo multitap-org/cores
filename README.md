@@ -27,7 +27,8 @@ before building and part of the source archive).
   frames of our own test content (`smoke/`); on Android it checks arm64 and
   16 KB page alignment.
 - `scripts/make-release.sh`: turns the CI's builds into a GitHub Release
-  (deterministic zips, the sources, `manifest.cfg` with sizes and SHA-256).
+  (deterministic zips, the sources, `manifest.cfg` with sizes and SHA-256),
+  keeping the latest release's files for the cores the run didn't build.
 - `tools/index_sign.cpp`: keygen / sign / verify for the downloader's indexes
   (Monocypher EdDSA, the same Monocypher piccolo verifies with). The server's
   publisher (private repo) pulls the latest release, checks it, writes one
@@ -40,6 +41,13 @@ before building and part of the source archive).
   freedesktop 25.08 Flatpak SDK (x86_64, aarch64), Windows with MSYS2 UCRT64,
   Android with the NDK (API 28, 16 KB pages), the web with emsdk (the version
   piccolo's web build pins).
+- Only the cores that changed are built (`scripts/changed-cores.sh`): a
+  change under `cores/<core>/` builds that core on every platform; a change
+  to what every build shares (`scripts/`, `deps/`, `smoke/`, the workflow), a
+  removed core or a run started by hand builds them all; the README, the
+  keys and the pin check build nothing. On main the release takes the cores
+  this run didn't build from the latest release, unchanged, so each release
+  still lists every core.
 
 ## Our changes to the cores
 

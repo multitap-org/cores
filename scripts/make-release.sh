@@ -1,6 +1,6 @@
 #!/bin/sh
 # Turns the CI's build artifacts into the files of one GitHub Release:
-#   scripts/make-release.sh <artifacts folder> <output folder>
+#   scripts/make-release.sh <artifacts folder> <output folder> [<previous release folder>]
 # The artifacts folder holds one folder per build, named <core>-<target>
 # (target: linux-x86_64, linux-aarch64, windows-x86_64, android-arm64-v8a),
 # each with that build's dist/ (<platform>/<library> and source/<tarball>).
@@ -10,15 +10,26 @@
 # name), the source tarballs, and manifest.cfg: one [<target>/<core>] block per
 # build with what the downloader needs (name, version, license, free, size,
 # SHA-256 ...). The server's publisher turns the manifest into signed indexes.
+#
+# The CI builds only the cores that changed (scripts/changed-cores.sh). The
+# previous release folder (the latest release's files, manifest.cfg
+# included) brings the rest: each of its blocks this run didn't build is
+# kept as it is, with its zip and source, so every release lists every core.
+# A block of a core no longer in cores/ is dropped; one whose commit isn't
+# core.cfg's any more, or whose zip doesn't match its SHA-256, stops the
+# release.
 set -eu
 . "$(dirname "$0")/common.sh"
 
-[ $# -eq 2 ] || die "usage: make-release.sh <artifacts folder> <output folder>"
+[ $# -eq 2 ] || [ $# -eq 3 ] || die "usage: make-release.sh <artifacts folder> <output folder> [<previous release folder>]"
 artifacts=$1
 out=$2
+previous=${3:-}
 mkdir -p "$out"
 manifest="$out/manifest.cfg"
-echo "# multitap cores: what one CI run built (scripts/make-release.sh)" > "$manifest"
+echo "# multitap cores: one CI run's builds plus the unchanged ones before them (scripts/make-release.sh)" > "$manifest"
+# The [<target>/<core>] blocks this run built, one per line.
+built=""
 
 sha256_of() {
     sha256sum "$1" | cut -d ' ' -f 1
@@ -96,5 +107,45 @@ for dir in "$artifacts"/*/; do
         echo "source=$source_name"
         echo "source_sha256=$(sha256_of "$out/$source_name")"
     } >> "$manifest"
+    built="$built
+[$target/$core]"
     echo "release: $target/$core -> $asset"
 done
+
+[ -n "$previous" ] || exit 0
+[ -f "$previous/manifest.cfg" ] || { echo "release: no previous manifest.cfg, nothing kept"; exit 0; }
+
+# One file per block of the previous manifest (its header line first).
+blocks="$out/.previous-blocks"
+rm -rf "$blocks"
+mkdir -p "$blocks"
+awk -v dir="$blocks" '/^\[/ { n++; f = sprintf("%s/%05d", dir, n) } n { print > f }' "$previous/manifest.cfg"
+
+for block in "$blocks"/*; do
+    [ -f "$block" ] || continue
+    header=$(head -n 1 "$block")
+    case "$built" in
+        *"$header"*) continue ;;
+    esac
+    core=$(cfg_get "$block" core)
+    cfg="$repo_root/cores/$core/core.cfg"
+    if [ ! -f "$cfg" ]; then
+        echo "release: $header dropped (no cores/$core)"
+        continue
+    fi
+    [ "$(cfg_get "$block" commit)" = "$(cfg_get "$cfg" commit)" ] ||
+        die "$header: the previous release has commit $(cfg_get "$block" commit), core.cfg $(cfg_get "$cfg" commit), and this run didn't build it"
+    asset=$(cfg_get "$block" asset)
+    source_name=$(cfg_get "$block" source)
+    [ -f "$previous/$asset" ] || die "$header: the previous release has no $asset"
+    [ "$(sha256_of "$previous/$asset")" = "$(cfg_get "$block" sha256)" ] || die "$header: $asset doesn't match its SHA-256"
+    [ -f "$previous/$source_name" ] || die "$header: the previous release has no $source_name"
+    cp "$previous/$asset" "$out/$asset"
+    if [ ! -f "$out/$source_name" ]; then
+        cp "$previous/$source_name" "$out/$source_name"
+    fi
+    # The block as it was, blank lines between blocks as above.
+    { echo ""; grep -v '^$' "$block"; } >> "$manifest"
+    echo "release: $header kept from the previous release ($asset)"
+done
+rm -rf "$blocks"
