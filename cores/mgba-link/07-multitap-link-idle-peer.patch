@@ -1,0 +1,103 @@
+From f14a439d13be189ee71fd71e15d86eed02a66642 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Tue, 8 Dec 2026 11:19:11 -0500
+Subject: [PATCH] libretro: a Game Boy peer with its serial port off gives 0x00
+
+A Game Boy that is on the cable but has its serial port off (SC bit 7
+clear) holds its line low, so the clocking end reads 0x00 (SameBoy's
+GB_serial_get_data_bit); only a missing peer is an open line, 0xFF.
+gb-sio's STATE gains byte 3 bit 4, OFF, as in Multitap's SameBoy and
+Gambatte drivers; a driver that never sends it reads as 0xFF.
+---
+ src/platform/libretro/link_gb.c | 13 ++++++++++---
+ src/platform/libretro/link_gb.h |  9 +++++++--
+ 2 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/src/platform/libretro/link_gb.c b/src/platform/libretro/link_gb.c
+index 8285a21c5..774f4a3e5 100644
+--- a/src/platform/libretro/link_gb.c
++++ b/src/platform/libretro/link_gb.c
+@@ -15,6 +15,7 @@
+ #define GB_LINK_FLAG_FAST 2
+ #define GB_LINK_FLAG_VERDICT 4
+ #define GB_LINK_FLAG_TOOK 8
++#define GB_LINK_FLAG_OFF 16
+ #define GB_LINK_NUMBER_MASK 0xFFFFFFu
+ 
+ #define GB_LINK_XFER_NORMAL 8192
+@@ -92,6 +93,9 @@ static void _publishState(struct GBLinkSIO* sio, uint8_t sb, uint8_t sc) {
+ 	if (GBRegisterSCIsEnable(sc) && !GBRegisterSCIsShiftClock(sc) && !_busy(sio, sc)) {
+ 		flags |= GB_LINK_FLAG_ARMED;
+ 	}
++	if (!GBRegisterSCIsEnable(sc)) {
++		flags |= GB_LINK_FLAG_OFF;
++	}
+ 	out = (flags & GB_LINK_FLAG_ARMED) ? sb : 0xFF;
+ 	if (sio->published && out == sio->lastSb && flags == sio->lastFlags) {
+ 		return;
+@@ -171,6 +175,7 @@ static void _applyMessage(void* context, const struct LinkPortMessage* message)
+ 	if (data[0] == GB_LINK_STATE) {
+ 		sio->peerSb = data[2];
+ 		sio->peerArmed = (data[3] & GB_LINK_FLAG_ARMED) != 0;
++		sio->peerOff = (data[3] & GB_LINK_FLAG_OFF) != 0;
+ 	} else if (data[0] == GB_LINK_CLOCK) {
+ 		sio->lastClock = message->tick;
+ 		sio->clockSeen = true;
+@@ -189,6 +194,7 @@ static void _applyMessage(void* context, const struct LinkPortMessage* message)
+ static void _forgetPeer(struct GBLinkSIO* sio) {
+ 	sio->peerSb = 0xFF;
+ 	sio->peerArmed = false;
++	sio->peerOff = false;
+ 	sio->published = false;
+ 	sio->clockReady = false;
+ }
+@@ -233,12 +239,13 @@ static uint8_t _writeSC(struct GBSIODriver* driver, uint8_t value) {
+ 	if (GBRegisterSCIsEnable(value) && GBRegisterSCIsShiftClock(value) && LinkPortOnBus(sio->port) &&
+ 	    LinkPortCanSend(sio->port)) {
+ 		/* This console clocks a transfer: mGBA has scheduled its bits, and
+-		 * shifts in what the other end had in its register (an open line
+-		 * reads 0xFF). */
++		 * shifts in what the other end had in its register. Not armed, the
++		 * peer still drives the line: 0x00 with its port off, 0xFF while it
++		 * clocks a transfer of its own. */
+ 		/* The verdict, decided here once and sent with the clock: whether
+ 		 * the peer counts as armed, and the byte taken from it. */
+ 		bool took = sio->peerArmed;
+-		uint8_t taken = took ? sio->peerSb : 0xFF;
++		uint8_t taken = took ? sio->peerSb : (sio->peerOff ? 0x00 : 0xFF);
+ 		uint8_t flags = GB_LINK_FLAG_VERDICT | (took ? GB_LINK_FLAG_TOOK : 0);
+ 		sio->fastSeen = sio->cgb && GBRegisterSCIsClockSpeed(value);
+ 		if (sio->fastSeen) {
+diff --git a/src/platform/libretro/link_gb.h b/src/platform/libretro/link_gb.h
+index 7086f019e..587ba6d90 100644
+--- a/src/platform/libretro/link_gb.h
++++ b/src/platform/libretro/link_gb.h
+@@ -11,11 +11,15 @@
+  * same exchange as Multitap's SameBoy driver. Every message is 8 bytes,
+  * broadcast:
+  *   STATE (1): byte 2 = SB if ARMED else 0xFF, byte 3 bit 0 = ARMED (SC bit 7
+- *              set, external clock, no transfer running). Sent on change.
++ *              set, external clock, no transfer running), byte 3 bit 4 =
++ *              OFF (SC bit 7 clear). Sent on change.
+  *   CLOCK (2): byte 2 = the byte the clocking end shifts out, byte 3 bit 1 =
+  *              FAST (the Game Boy Color's 262144 Hz rate).
+  * The end on the internal clock sends CLOCK as its transfer starts and shifts
+- * in the byte of the peer's last STATE. A peer ARMED once its clock reaches
++ * in the byte of the peer's last STATE; a peer there but not ARMED gives 0x00
++ * when OFF (a Game Boy not shifting holds its line low) and 0xFF otherwise,
++ * and only a missing peer is an open line, 0xFF. A driver that never sends
++ * OFF reads as 0xFF. A peer ARMED once its clock reaches
+  * the CLOCK's stamp shifts in the CLOCK's byte over the transfer's length
+  * (8192 ticks, 256 when FAST); a CLOCK not taken within that is dropped. A
+  * tick is mGBA's own Game Boy cycle unit, 8388608 Hz.
+@@ -46,6 +50,7 @@ struct GBLinkSIO {
+ 	/* The peer's serial register, from its last STATE that has landed. */
+ 	uint8_t peerSb;
+ 	bool peerArmed;
++	bool peerOff;
+ 	/* What this console said last, so a game polling SC doesn't flood the
+ 	 * wire. */
+ 	uint8_t lastSb;
+-- 
+2.53.0
+
