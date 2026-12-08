@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Tue, 8 Dec 2026 06:11:02 -0500
+Subject: [PATCH 3/6] GBA SIO: honor clock selection and ignore unarmed peers
+
+Patch 0010 of Squirbie/handheld-link-cores (cores/gba-mgba-dual/patches,
+commit db00c5f, MPL-2.0), applied to mgba-emu/mgba master.
+Origin given there: hanbang (this project)
+---
+ src/gba/sio.c          | 19 +++++++++++++++----
+ src/gba/sio/lockstep.c | 31 ++++++++++++++++++++++++++-----
+ 2 files changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/src/gba/sio.c b/src/gba/sio.c
+index 22b79675e..9f725d07a 100644
+--- a/src/gba/sio.c
++++ b/src/gba/sio.c
+@@ -163,6 +163,7 @@ void GBASIOWriteSIOCNT(struct GBASIO* sio, uint16_t value) {
+ 	int id = 0;
+ 	int connected = 0;
+ 	bool handled = false;
++	bool start = false;
+ 	if (sio->driver) {
+ 		handled = sio->driver->handlesMode(sio->driver, sio->mode);
+ 		if (handled) {
+@@ -197,9 +198,11 @@ void GBASIOWriteSIOCNT(struct GBASIO* sio, uint16_t value) {
+ 				sio->p->memory.io[GBA_REG(SIOMULTI2)] = 0xFFFF;
+ 				sio->p->memory.io[GBA_REG(SIOMULTI3)] = 0xFFFF;
+ 				sio->rcnt = GBASIORegisterRCNTClearSc(sio->rcnt);
+-				_startTransfer(sio);
++				start = true;
+ 			} else {
+-				// TODO
++				// In MULTI a child's busy bit is driven by the parent's
++				// clock, not by writes to its own SIOCNT.
++				value = GBASIOMultiplayerClearBusy(value);
+ 			}
+ 		}
+ 		break;
+@@ -210,8 +213,11 @@ void GBASIOWriteSIOCNT(struct GBASIO* sio, uint16_t value) {
+ 		if (GBASIONormalGetSc(value)) {
+ 			sio->rcnt = GBASIORegisterRCNTFillSc(sio->rcnt);
+ 		}
+-		if (GBASIONormalIsStart(value) && !GBASIONormalIsStart(sio->siocnt)) {
+-			_startTransfer(sio);
++		if (GBASIONormalIsStart(value) && !GBASIONormalIsStart(sio->siocnt)
++		    && GBASIONormalGetSc(value)) {
++			// An external-clock start only arms the shifter. Without
++			// an incoming clock it must remain busy, with no SIO IRQ.
++			start = true;
+ 		}
+ 		break;
+ 	default:
+@@ -236,6 +242,11 @@ void GBASIOWriteSIOCNT(struct GBASIO* sio, uint16_t value) {
+ 		}
+ 	}
+ 	sio->siocnt = value;
++	if (start) {
++		// The driver and the completion timer must use this write's
++		// baud/clock selection, including a mode-and-start write.
++		_startTransfer(sio);
++	}
+ }
+ 
+ uint16_t GBASIOWriteRegister(struct GBASIO* sio, uint32_t address, uint16_t value) {
+diff --git a/src/gba/sio/lockstep.c b/src/gba/sio/lockstep.c
+index 090de91d3..c4d9217db 100644
+--- a/src/gba/sio/lockstep.c
++++ b/src/gba/sio/lockstep.c
+@@ -920,6 +920,7 @@ void _enqueueEvent(struct GBASIOLockstepCoordinator* coordinator, const struct G
+ }
+ 
+ void _lockstepEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
++	UNUSED(cyclesLate);
+ 	struct GBASIOLockstepDriver* lockstep = context;
+ 	struct GBASIOLockstepCoordinator* coordinator = lockstep->coordinator;
+ 	MutexLock(&coordinator->mutex);
+@@ -994,11 +995,31 @@ void _lockstepEvent(struct mTiming* timing, void* context, uint32_t cyclesLate)
+ 				mLOG(GBA_SIO, DEBUG, "Discarding stale transfer start from timestamp %X", event->timestamp);
+ 				break;
+ 			}
+-			_setData(coordinator, player->playerId, sio);
+-			nextEvent = _cycleDiff(event->finishCycle, GBASIOLockstepTime(player)) - cyclesLate;
+-			player->driver->d.p->siocnt |= 0x80;
+-			mTimingDeschedule(&sio->p->timing, &sio->completeEvent);
+-			mTimingSchedule(&sio->p->timing, &sio->completeEvent, nextEvent);
++			// Attachment alone does not connect a shifter. A unit in
++			// GPIO/another mode must not supply stale data or receive
++			// a phantom completion. Normal mode additionally requires
++			// an armed external-clock receiver.
++			bool participating = player->mode == coordinator->transferMode;
++			if (player->mode == GBA_SIO_NORMAL_8 || player->mode == GBA_SIO_NORMAL_32) {
++				participating = participating && GBASIONormalIsStart(sio->siocnt)
++				                && !GBASIONormalGetSc(sio->siocnt);
++			}
++			if (participating) {
++				_setData(coordinator, player->playerId, sio);
++				// CurrentTime already includes callback lateness. Do not
++				// subtract cyclesLate a second time from an absolute end.
++				nextEvent = _cycleDiff(event->finishCycle, GBASIOLockstepTime(player));
++				sio->siocnt |= 0x80;
++				if (player->mode == GBA_SIO_MULTI) {
++					int i;
++					for (i = 0; i < MAX_GBAS; ++i) {
++						sio->p->memory.io[GBA_REG(SIOMULTI0) + i] = 0xFFFF;
++					}
++					sio->rcnt = GBASIORegisterRCNTClearSc(sio->rcnt);
++				}
++				mTimingDeschedule(&sio->p->timing, &sio->completeEvent);
++				mTimingSchedule(&sio->p->timing, &sio->completeEvent, nextEvent);
++			}
+ 			GBASIOLockstepCoordinatorAckPlayer(coordinator, player);
+ 			break;
+ 		case SIO_EV_MODE_SET:
