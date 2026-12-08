@@ -21,17 +21,25 @@ each core instance is one console, and the frontend's bus joins them.
   same exchange as Multitap's SameBoy driver.
 - libretro_link.h: that pull request's part of libretro.h (MIT).
 
+Both ends of a transfer follow one verdict, the clocking console's, and
+never their own timing: its START (gba-sio) or CLOCK (gb-sio) says which
+peers it counted as ready and what it took from them, in fields the
+original payloads leave at 0 and in a new gba-sio kind, XFER_VERDICT (8).
+Every transfer carries a running number on both sides, and one out of step
+is logged as "Link cable: desync at transfer N". A peer that sends no
+verdict (RetroXR's driver, Gambatte) is handled as before.
+
 A frontend that doesn't answer env 109 gets mGBA unchanged.
 ---
  src/platform/libretro/libretro.c      | 117 +++-
  src/platform/libretro/libretro_link.h | 924 ++++++++++++++++++++++++++
- src/platform/libretro/link_gb.c       | 214 ++++++
- src/platform/libretro/link_gb.h       |  61 ++
- src/platform/libretro/link_gba.c      | 558 ++++++++++++++++
- src/platform/libretro/link_gba.h      |  76 +++
+ src/platform/libretro/link_gb.c       | 280 ++++++++
+ src/platform/libretro/link_gb.h       |  76 +++
+ src/platform/libretro/link_gba.c      | 686 +++++++++++++++++++
+ src/platform/libretro/link_gba.h      | 101 +++
  src/platform/libretro/link_port.c     | 253 +++++++
  src/platform/libretro/link_port.h     | 126 ++++
- 8 files changed, 2327 insertions(+), 2 deletions(-)
+ 8 files changed, 2561 insertions(+), 2 deletions(-)
  create mode 100644 src/platform/libretro/libretro_link.h
  create mode 100644 src/platform/libretro/link_gb.c
  create mode 100644 src/platform/libretro/link_gb.h
@@ -1151,10 +1159,10 @@ index 000000000..a05971bdd
 +#endif /* LIBRETRO_LINK_H__ */
 diff --git a/src/platform/libretro/link_gb.c b/src/platform/libretro/link_gb.c
 new file mode 100644
-index 000000000..a02fed338
+index 000000000..8285a21c5
 --- /dev/null
 +++ b/src/platform/libretro/link_gb.c
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,280 @@
 +/* Copyright (c) 2026 Multitap
 + *
 + * This Source Code Form is subject to the terms of the Mozilla Public
@@ -1170,6 +1178,9 @@ index 000000000..a02fed338
 +#define GB_LINK_CLOCK 2
 +#define GB_LINK_FLAG_ARMED 1
 +#define GB_LINK_FLAG_FAST 2
++#define GB_LINK_FLAG_VERDICT 4
++#define GB_LINK_FLAG_TOOK 8
++#define GB_LINK_NUMBER_MASK 0xFFFFFFu
 +
 +#define GB_LINK_XFER_NORMAL 8192
 +#define GB_LINK_XFER_FAST 256
@@ -1203,13 +1214,26 @@ index 000000000..a02fed338
 +	return _inUse(sio) ? GB_LINK_HORIZON_IN_USE : GB_LINK_HORIZON_IDLE;
 +}
 +
-+static void _wire(struct GBLinkSIO* sio, uint8_t kind, uint8_t sb, uint8_t flags) {
++static void _wireFull(struct GBLinkSIO* sio, uint8_t kind, uint8_t sb, uint8_t flags, uint8_t taken,
++                      uint32_t number) {
 +	uint8_t message[GB_LINK_MESSAGE_SIZE] = { 0 };
 +	message[0] = kind;
 +	message[1] = (uint8_t) (sio->port->index >= 0 ? sio->port->index : 0);
 +	message[2] = sb;
 +	message[3] = flags;
++	message[4] = taken;
++	message[5] = number & 0xFF;
++	message[6] = (number >> 8) & 0xFF;
++	message[7] = (number >> 16) & 0xFF;
 +	LinkPortSend(sio->port, LinkPortCommit(sio->port), RETRO_LINK_BROADCAST, message, sizeof(message));
++}
++
++static void _wire(struct GBLinkSIO* sio, uint8_t kind, uint8_t sb, uint8_t flags) {
++	_wireFull(sio, kind, sb, flags, 0, 0);
++}
++
++static void _desync(uint32_t number) {
++	mLOG(GB_SIO, WARN, "Link cable: desync at transfer %u", (unsigned) number);
 +}
 +
 +/* A transfer running: this console clocking one (SC enabled on the internal
@@ -1243,14 +1267,29 @@ index 000000000..a02fed338
 +	_wire(sio, GB_LINK_STATE, out, flags);
 +}
 +
-+/* A peer's clock: taken if this console is armed on the external clock within
-+ * the transfer's length, else dropped. sc as it is now. */
-+static void _takeClock(struct GBLinkSIO* sio, uint8_t sc) {
++/* Shifts a peer's clock in, from now: mGBA's own serial event shifts the byte
++ * in, one bit per period, and raises the interrupt after the eighth. Its
++ * period is in CPU cycles, doubled at normal speed. */
++static void _shiftIn(struct GBLinkSIO* sio, uint8_t sb, bool fast, uint8_t sc) {
 +	struct GBSIO* gbSio = sio->d.p;
 +	struct GB* gb = _gb(sio);
++	int32_t bitTicks = (int32_t) ((fast ? GB_LINK_XFER_FAST : GB_LINK_XFER_NORMAL) / 8);
++	sio->clockReady = false;
++	sio->fastSeen = fast;
++	gbSio->pendingSB = sb;
++	gbSio->remainingBits = 8;
++	gbSio->period = bitTicks / (2 - gb->doubleSpeed);
++	mTimingDeschedule(&gb->timing, &gbSio->event);
++	mTimingSchedule(&gb->timing, &gbSio->event, bitTicks);
++	_publishState(sio, gb->memory.io[GB_REG_SB], sc);
++}
++
++/* A peer's clock without a verdict: taken if this console is armed on the
++ * external clock within the transfer's length, else dropped. sc as it is
++ * now. */
++static void _takeClock(struct GBLinkSIO* sio, uint8_t sc) {
 +	uint64_t now = LinkPortNow(sio->port);
 +	uint64_t length;
-+	int32_t bitTicks;
 +	if (!sio->clockReady || now < sio->clockAt || _busy(sio, sc)) {
 +		return;
 +	}
@@ -1261,18 +1300,31 @@ index 000000000..a02fed338
 +		}
 +		return;
 +	}
++	_shiftIn(sio, sio->clockSb, sio->clockFast, sc);
++}
++
++/* A peer's clock with a verdict, at its stamp: shifted in exactly when the
++ * clocking end counted this console as armed. */
++static void _followVerdict(struct GBLinkSIO* sio, const uint8_t* data) {
++	uint8_t sc = _gb(sio)->memory.io[GB_REG_SC];
++	bool took = (data[3] & GB_LINK_FLAG_TOOK) != 0;
++	uint32_t number = (uint32_t) data[5] | ((uint32_t) data[6] << 8) | ((uint32_t) data[7] << 16);
++	uint32_t expected = took ? ((sio->transferNumber + 1) & GB_LINK_NUMBER_MASK) : sio->transferNumber;
 +	sio->clockReady = false;
-+	sio->fastSeen = sio->clockFast;
-+	/* mGBA's own serial event shifts the byte in, one bit per period, and
-+	 * raises the interrupt after the eighth. Its period is in CPU cycles,
-+	 * doubled at normal speed. */
-+	bitTicks = (int32_t) (length / 8);
-+	gbSio->pendingSB = sio->clockSb;
-+	gbSio->remainingBits = 8;
-+	gbSio->period = bitTicks / (2 - gb->doubleSpeed);
-+	mTimingDeschedule(&gb->timing, &gbSio->event);
-+	mTimingSchedule(&gb->timing, &gbSio->event, bitTicks);
-+	_publishState(sio, gb->memory.io[GB_REG_SB], sc);
++	if (sio->numberSynced && number != expected) {
++		_desync(number);
++	}
++	sio->transferNumber = number;
++	sio->numberSynced = true;
++	if (!took) {
++		return;
++	}
++	if (!GBRegisterSCIsEnable(sc) || GBRegisterSCIsShiftClock(sc) || sio->d.p->remainingBits > 0) {
++		/* Counted as armed, and not armed: the ends disagree. */
++		_desync(number);
++		return;
++	}
++	_shiftIn(sio, data[2], (data[3] & GB_LINK_FLAG_FAST) != 0, sc);
 +}
 +
 +static void _applyMessage(void* context, const struct LinkPortMessage* message) {
@@ -1291,7 +1343,11 @@ index 000000000..a02fed338
 +		sio->clockAt = message->tick;
 +		sio->clockSb = data[2];
 +		sio->clockFast = (data[3] & GB_LINK_FLAG_FAST) != 0;
-+		_takeClock(sio, _gb(sio)->memory.io[GB_REG_SC]);
++		if (data[3] & GB_LINK_FLAG_VERDICT) {
++			_followVerdict(sio, data);
++		} else {
++			_takeClock(sio, _gb(sio)->memory.io[GB_REG_SC]);
++		}
 +	}
 +}
 +
@@ -1303,7 +1359,11 @@ index 000000000..a02fed338
 +}
 +
 +static void _membership(void* context) {
-+	_forgetPeer(context);
++	struct GBLinkSIO* sio = context;
++	_forgetPeer(sio);
++	/* A new cable: the transfers are counted afresh. */
++	sio->transferNumber = 0;
++	sio->numberSynced = false;
 +}
 +
 +static void _poll(void* context) {
@@ -1340,11 +1400,25 @@ index 000000000..a02fed338
 +		/* This console clocks a transfer: mGBA has scheduled its bits, and
 +		 * shifts in what the other end had in its register (an open line
 +		 * reads 0xFF). */
++		/* The verdict, decided here once and sent with the clock: whether
++		 * the peer counts as armed, and the byte taken from it. */
++		bool took = sio->peerArmed;
++		uint8_t taken = took ? sio->peerSb : 0xFF;
++		uint8_t flags = GB_LINK_FLAG_VERDICT | (took ? GB_LINK_FLAG_TOOK : 0);
 +		sio->fastSeen = sio->cgb && GBRegisterSCIsClockSpeed(value);
++		if (sio->fastSeen) {
++			flags |= GB_LINK_FLAG_FAST;
++		}
 +		sio->lastClock = LinkPortNow(sio->port);
 +		sio->clockSeen = true;
-+		_wire(sio, GB_LINK_CLOCK, sb, sio->fastSeen ? GB_LINK_FLAG_FAST : 0);
-+		driver->p->pendingSB = sio->peerArmed ? sio->peerSb : 0xFF;
++		if (took) {
++			/* Consumed: the peer says ARMED again once it re-arms. */
++			sio->transferNumber = (sio->transferNumber + 1) & GB_LINK_NUMBER_MASK;
++			sio->peerArmed = false;
++		}
++		sio->numberSynced = true;
++		_wireFull(sio, GB_LINK_CLOCK, sb, flags, taken, sio->transferNumber);
++		driver->p->pendingSB = taken;
 +	}
 +	_takeClock(sio, value);
 +	_publishState(sio, sb, value);
@@ -1371,10 +1445,10 @@ index 000000000..a02fed338
 +}
 diff --git a/src/platform/libretro/link_gb.h b/src/platform/libretro/link_gb.h
 new file mode 100644
-index 000000000..bb87bab59
+index 000000000..7086f019e
 --- /dev/null
 +++ b/src/platform/libretro/link_gb.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,76 @@
 +/* Copyright (c) 2026 Multitap
 + *
 + * This Source Code Form is subject to the terms of the Mozilla Public
@@ -1395,7 +1469,17 @@ index 000000000..bb87bab59
 + * in the byte of the peer's last STATE. A peer ARMED once its clock reaches
 + * the CLOCK's stamp shifts in the CLOCK's byte over the transfer's length
 + * (8192 ticks, 256 when FAST); a CLOCK not taken within that is dropped. A
-+ * tick is mGBA's own Game Boy cycle unit, 8388608 Hz. */
++ * tick is mGBA's own Game Boy cycle unit, 8388608 Hz.
++ *
++ * Multitap's addition, in CLOCK's reserved bytes, so that both ends follow
++ * one verdict, the clocking end's, never their own timing:
++ *   byte 3 bit 2 = VERDICT, bit 3 = TOOK (the clocking end counted the peer
++ *   as armed), byte 4 = the byte it took, bytes 5-7 = the transfer number
++ *   (little-endian, counting the transfers that took place).
++ * A peer receiving a VERDICT shifts the clock in exactly when TOOK is set, at
++ * the CLOCK's stamp, and never otherwise. A CLOCK without one (Gambatte's)
++ * follows the window above. A number out of step is logged as "Link cable:
++ * desync at transfer N". */
 +
 +#include <mgba-util/common.h>
 +
@@ -1428,6 +1512,11 @@ index 000000000..bb87bab59
 +	bool clockFast;
 +	uint64_t clockAt;
 +	uint8_t clockSb;
++
++	/* The running transfer number, the same at both ends once a VERDICT has
++	 * carried one. */
++	uint32_t transferNumber;
++	bool numberSynced;
 +};
 +
 +void GBLinkSIOCreate(struct GBLinkSIO* sio, struct LinkPort* port, bool cgb);
@@ -1438,10 +1527,10 @@ index 000000000..bb87bab59
 +#endif
 diff --git a/src/platform/libretro/link_gba.c b/src/platform/libretro/link_gba.c
 new file mode 100644
-index 000000000..a219d733a
+index 000000000..22004bf9a
 --- /dev/null
 +++ b/src/platform/libretro/link_gba.c
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,686 @@
 +/* Copyright (c) 2026 Multitap
 + *
 + * This Source Code Form is subject to the terms of the Mozilla Public
@@ -1460,7 +1549,12 @@ index 000000000..a219d733a
 +	GBA_LINK_XFER_DATA = 3,
 +	GBA_LINK_LINES = 4,
 +	GBA_LINK_STATE_ACK = 5,
++	GBA_LINK_XFER_VERDICT = 8,
 +};
++/* XFER_START's second word: a verdict, the slots it counts, the number. */
++#define GBA_LINK_VERDICT 0x80000000u
++#define GBA_LINK_SLOT_MASK 0xFu
++#define GBA_LINK_NUMBER_MASK 0x7FFFFFu
 +#define GBA_LINK_MESSAGE_SIZE 12
 +#define GBA_LINK_TOKEN_CARTRIDGE 0x80000000u
 +#define GBA_LINK_TOKEN_FLAGS 0xC0000000u
@@ -1478,10 +1572,10 @@ index 000000000..a219d733a
 + * every few dozen cycles. So a console on the external clock sends its word
 + * when it arms (start bit set), which is when a game has written it; a
 + * console clocking a transfer stamps its start one horizon after it wrote the
-+ * start bit, so the word of a peer armed before that write lands first. A
-+ * peer that arms after the clocking console's write, but before its clock
-+ * arrives, shifts in the clocking console's word while that console reads an
-+ * open line. */
++ * start bit, so the word of a peer armed before that write lands first. That
++ * console counts the peers whose words have landed and says so in the START;
++ * a peer it didn't count stays armed for the next transfer, even if it armed
++ * before the clock reached it. */
 +#define GBA_LINK_HORIZON 2048
 +
 +static void _write32(uint8_t* p, uint32_t value) {
@@ -1570,11 +1664,17 @@ index 000000000..a219d733a
 +	return _normalMode(sio) && GBASIONormalIsStart(siocnt) && !GBASIONormalGetSc(siocnt);
 +}
 +
++static uint32_t _nextNumber(uint32_t number) {
++	return (number + 1) & GBA_LINK_NUMBER_MASK;
++}
++
 +static void _clearTransfer(struct GBALinkSIO* sio) {
 +	sio->armedSent = false;
-+	sio->received = 0;
-+	memset(sio->multiData, 0xFF, sizeof(sio->multiData));
-+	memset(sio->normalData, 0xFF, sizeof(sio->normalData));
++	sio->verdict = false;
++	sio->clocker = -1;
++	sio->mask = 0;
++	sio->wordsSeen = 0;
++	memset(sio->words, 0xFF, sizeof(sio->words));
 +}
 +
 +/* The word this console offers, from the register its mode sends from. */
@@ -1595,19 +1695,21 @@ index 000000000..a219d733a
 +	if (index >= MAX_GBAS) {
 +		return;
 +	}
-+	if (sio->mode == GBA_SIO_MULTI) {
-+		sio->multiData[index] = (uint16_t) word;
-+	} else {
-+		sio->normalData[index] = word;
-+	}
-+	sio->received |= 1u << index;
++	sio->words[index] = word;
++	sio->wordsSeen |= 1u << index;
++}
++
++static void _desync(struct GBALinkSIO* sio, uint32_t number) {
++	UNUSED(sio);
++	mLOG(GBA_SIO, WARN, "Link cable: desync at transfer %u", (unsigned) number);
 +}
 +
 +/* Normal mode: this console's word, sent when it arms, and again if the game
-+ * changes it while armed. */
++ * changes it while armed. It carries the last transfer this console saw: the
++ * clocking console counts it only for the transfer after that one. */
 +static void _sendArmedWord(struct GBALinkSIO* sio, uint16_t siocnt) {
 +	uint32_t word;
-+	if (!_armed(sio, siocnt) || !_onBus(sio) || !LinkPortCanSend(sio->port)) {
++	if (!_armed(sio, siocnt) || !_onBus(sio) || !LinkPortCanSend(sio->port) || sio->transferActive) {
 +		return;
 +	}
 +	word = _localWord(sio);
@@ -1616,8 +1718,7 @@ index 000000000..a219d733a
 +	}
 +	sio->armedSent = true;
 +	sio->armedWord = word;
-+	_storeWord(sio, (unsigned) sio->selfId, word);
-+	_send(sio, GBA_LINK_XFER_DATA, word, 0);
++	_send(sio, GBA_LINK_XFER_DATA, word, sio->transferNumber);
 +}
 +
 +/* mGBA finishes the transfer (registers, busy bit, interrupt) at finishTick. */
@@ -1637,14 +1738,31 @@ index 000000000..a219d733a
 +	return sio->transferActive && mTimingIsScheduled(&sio->d.p->p->timing, &sio->d.p->completeEvent);
 +}
 +
-+/* A peer's XFER_START, at its landing tick, which is the transfer's start. */
-+static void _peerStart(struct GBALinkSIO* sio, uint32_t cycles) {
++/* A peer's XFER_START, at its landing tick, which is the transfer's start.
++ * With a verdict, this console takes part exactly when the clocking console
++ * counted it, whatever its own registers say now: both ends then move the
++ * same words. A START without one (RetroXR's driver) counts everyone. */
++static void _peerStart(struct GBALinkSIO* sio, unsigned from, uint32_t cycles, uint32_t info) {
 +	struct GBASIO* gbaSio = sio->d.p;
 +	struct GBA* gba = _gba(sio);
++	bool verdict = (info & GBA_LINK_VERDICT) != 0;
++	uint32_t mask = verdict ? (info & GBA_LINK_SLOT_MASK) : GBA_LINK_SLOT_MASK;
++	uint32_t number = (info >> 8) & GBA_LINK_NUMBER_MASK;
++	uint32_t self = 1u << sio->selfId;
 +	uint32_t word;
++	if (verdict) {
++		if (sio->numberSynced && number != _nextNumber(sio->transferNumber)) {
++			_desync(sio, number);
++		}
++		sio->transferNumber = number;
++		sio->numberSynced = true;
++	}
++	if (cycles == 0 || cycles > GBA_ARM7TDMI_FREQUENCY || from >= MAX_GBAS) {
++		return;
++	}
 +	if (sio->mode == GBA_SIO_MULTI) {
 +		/* Only player 0 clocks a multiplayer transfer. */
-+		if (sio->selfId == 0) {
++		if (sio->selfId == 0 || !(mask & self)) {
 +			return;
 +		}
 +		gba->memory.io[GBA_REG(SIOMULTI0)] = 0xFFFF;
@@ -1653,29 +1771,75 @@ index 000000000..a219d733a
 +		gba->memory.io[GBA_REG(SIOMULTI3)] = 0xFFFF;
 +		gbaSio->siocnt = GBASIOMultiplayerFillBusy(gbaSio->siocnt);
 +		gbaSio->rcnt = GBASIORegisterRCNTClearSc(gbaSio->rcnt);
++		/* The word is taken now, when the clock reaches it, as hardware
++		 * takes it: a child's IRQ handler writes its next word after the
++		 * previous transfer. */
++		_clearTransfer(sio);
++		sio->clocker = (int) from;
++		sio->verdict = verdict;
++		sio->mask = mask;
++		word = _localWord(sio);
++		_storeWord(sio, (unsigned) sio->selfId, word);
++		_send(sio, GBA_LINK_XFER_DATA, word, sio->transferNumber);
++		_scheduleFinish(sio, LinkPortNow(sio->port) + cycles);
 +	} else if (_normalMode(sio)) {
-+		/* Normal mode: only a console armed on the external clock shifts
-+		 * with the peer's clock. Its word went out when it armed; the
-+		 * clocking console's word lands right after this START. */
-+		if (!_armed(sio, gbaSio->siocnt) || cycles == 0 || cycles > GBA_ARM7TDMI_FREQUENCY) {
++		if (verdict) {
++			if (!(mask & self)) {
++				/* Not counted: its word goes out again, for the next
++				 * transfer. */
++				sio->armedSent = false;
++				return;
++			}
++		} else if (!_armed(sio, gbaSio->siocnt)) {
 +			return;
 +		}
-+		_sendArmedWord(sio, gbaSio->siocnt);
++		/* The clocking console's word lands right after this START, and the
++		 * words it took from the counted peers after that. */
++		_clearTransfer(sio);
++		sio->clocker = (int) from;
++		sio->verdict = verdict;
++		sio->mask = mask;
 +		_scheduleFinish(sio, LinkPortNow(sio->port) + cycles);
-+		return;
-+	} else {
++	} else if (verdict && (mask & self)) {
++		/* Counted while in another mode: the ends disagree. */
++		_desync(sio, number);
++	}
++}
++
++/* An XFER_DATA: a word of the transfer in flight, or in normal mode an armed
++ * peer's word for the next one. */
++static void _peerData(struct GBALinkSIO* sio, unsigned from, uint32_t word, uint32_t number) {
++	if (from >= MAX_GBAS) {
 +		return;
 +	}
-+	if (cycles == 0 || cycles > GBA_ARM7TDMI_FREQUENCY) {
++	if (sio->transferActive && (!sio->verdict || number == sio->transferNumber)) {
++		if (sio->mode == GBA_SIO_MULTI && (sio->mask & (1u << from))) {
++			_storeWord(sio, from, word);
++			return;
++		}
++		if (_normalMode(sio) && (int) from == sio->clocker) {
++			_storeWord(sio, from, word);
++			return;
++		}
++	}
++	if (_normalMode(sio) && number == sio->transferNumber) {
++		sio->candidates[from] = word;
++		sio->candidatesSeen |= 1u << from;
++	}
++}
++
++/* Normal mode: the word the clocking console took from a counted peer. */
++static void _peerVerdict(struct GBALinkSIO* sio, unsigned from, uint32_t word, uint32_t info) {
++	unsigned slot = info & 0xFF;
++	uint32_t number = (info >> 8) & GBA_LINK_NUMBER_MASK;
++	if (!sio->transferActive || (int) from != sio->clocker || slot >= MAX_GBAS) {
 +		return;
 +	}
-+	/* The word is taken now, when the clock reaches it, as hardware takes it:
-+	 * a child's IRQ handler writes its next word after the previous transfer. */
-+	_clearTransfer(sio);
-+	word = _localWord(sio);
-+	_storeWord(sio, (unsigned) sio->selfId, word);
-+	_send(sio, GBA_LINK_XFER_DATA, word, 0);
-+	_scheduleFinish(sio, LinkPortNow(sio->port) + cycles);
++	if (number != sio->transferNumber || !(sio->mask & (1u << slot))) {
++		_desync(sio, number);
++		return;
++	}
++	_storeWord(sio, slot, word);
 +}
 +
 +static void _applyMessage(void* context, const struct LinkPortMessage* message) {
@@ -1701,10 +1865,13 @@ index 000000000..a219d733a
 +		}
 +		break;
 +	case GBA_LINK_XFER_START:
-+		_peerStart(sio, _read32(&data[4]));
++		_peerStart(sio, from, _read32(&data[4]), _read32(&data[8]));
 +		break;
 +	case GBA_LINK_XFER_DATA:
-+		_storeWord(sio, from, _read32(&data[4]));
++		_peerData(sio, from, _read32(&data[4]), _read32(&data[8]) & GBA_LINK_NUMBER_MASK);
++		break;
++	case GBA_LINK_XFER_VERDICT:
++		_peerVerdict(sio, from, _read32(&data[4]), _read32(&data[8]));
 +		break;
 +	case GBA_LINK_STATE_ACK:
 +	default:
@@ -1743,6 +1910,10 @@ index 000000000..a219d733a
 +	/* Indexed by bus slot: what the slots said before is about other
 +	 * consoles now. Everyone says it all again. */
 +	_forgetPeers(sio);
++	/* A new cable: the transfers are counted afresh. */
++	sio->transferNumber = 0;
++	sio->numberSynced = false;
++	sio->candidatesSeen = 0;
 +	sio->announceMode = true;
 +	sio->announceLines = true;
 +	if (sio->d.p) {
@@ -1885,7 +2056,9 @@ index 000000000..a219d733a
 +	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
 +	uint64_t commit;
 +	int32_t cycles;
-+	uint32_t word;
++	uint32_t mask;
++	uint32_t number;
++	unsigned i;
 +	if (!_carried(sio->mode) || !_onBus(sio) || !LinkPortCanSend(sio->port)) {
 +		/* mGBA times it and the game reads an unanswered cable. */
 +		return true;
@@ -1905,29 +2078,76 @@ index 000000000..a219d733a
 +	if (cycles <= 0) {
 +		return true;
 +	}
++	/* The verdict: which peers this transfer counts, decided here, once, and
++	 * sent to all of them. A multiplayer child counts if its last MODE that
++	 * landed says multiplayer; a normal-mode peer if its armed word for this
++	 * transfer has landed. */
++	mask = 1u << sio->selfId;
++	for (i = 0; i < sio->peers && i < MAX_GBAS; ++i) {
++		uint32_t bit = 1u << i;
++		if ((int) i == sio->selfId) {
++			continue;
++		}
++		if (sio->mode == GBA_SIO_MULTI) {
++			if ((sio->peerModesSeen & bit) && sio->peerModes[i] == GBA_SIO_MULTI) {
++				mask |= bit;
++			}
++		} else if (sio->candidatesSeen & bit) {
++			mask |= bit;
++		}
++	}
++	number = _nextNumber(sio->transferNumber);
++	_clearTransfer(sio);
++	sio->transferNumber = number;
++	sio->numberSynced = true;
++	sio->clocker = sio->selfId;
++	sio->verdict = true;
++	sio->mask = mask;
++	_storeWord(sio, (unsigned) sio->selfId, _localWord(sio));
 +	/* The transfer starts one horizon ahead, where this console promised
 +	 * its peers it might; the length rides in the body, a duration that means
-+	 * the same on every clock. START first, then this console's word. */
++	 * the same on every clock. START first, then this console's word, then
++	 * in normal mode the words it took. */
 +	commit = LinkPortCommit(sio->port);
-+	if (sio->mode == GBA_SIO_MULTI) {
-+		_clearTransfer(sio);
++	_send(sio, GBA_LINK_XFER_START, (uint32_t) cycles, GBA_LINK_VERDICT | mask | (number << 8));
++	_send(sio, GBA_LINK_XFER_DATA, sio->words[sio->selfId], number);
++	if (sio->mode != GBA_SIO_MULTI) {
++		for (i = 0; i < MAX_GBAS; ++i) {
++			if ((int) i == sio->selfId || !(mask & (1u << i))) {
++				continue;
++			}
++			_storeWord(sio, i, sio->candidates[i]);
++			_send(sio, GBA_LINK_XFER_VERDICT, sio->candidates[i], i | (number << 8));
++		}
++		/* The words not counted were for this transfer: their senders send
++		 * them again, for the next. */
++		sio->candidatesSeen = 0;
 +	}
-+	/* In normal mode the words that landed since the last transfer are the
-+	 * armed peers' words for this one. */
-+	word = _localWord(sio);
-+	_storeWord(sio, (unsigned) sio->selfId, word);
-+	_send(sio, GBA_LINK_XFER_START, (uint32_t) cycles, 0);
-+	_send(sio, GBA_LINK_XFER_DATA, word, 0);
 +	_scheduleFinish(sio, commit + (uint64_t) cycles);
 +	return false;
++}
++
++/* A slot's word at the transfer's end: a counted slot whose word is missing
++ * means the ends disagree. */
++static bool _counted(struct GBALinkSIO* sio, unsigned slot) {
++	uint32_t bit = 1u << slot;
++	if (!_onBus(sio) || slot >= MAX_GBAS || slot >= sio->peers || !(sio->mask & bit)) {
++		return false;
++	}
++	if (!(sio->wordsSeen & bit)) {
++		if (sio->verdict) {
++			_desync(sio, sio->transferNumber);
++		}
++		return false;
++	}
++	return true;
 +}
 +
 +static void _finishMultiplayer(struct GBASIODriver* driver, uint16_t data[4]) {
 +	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
 +	unsigned i;
 +	for (i = 0; i < 4; ++i) {
-+		bool have = _onBus(sio) && i < MAX_GBAS && (sio->received & (1u << i));
-+		data[i] = have ? sio->multiData[i] : 0xFFFF;
++		data[i] = _counted(sio, i) ? (uint16_t) sio->words[i] : 0xFFFF;
 +	}
 +	sio->transferActive = false;
 +	_clearTransfer(sio);
@@ -1948,10 +2168,7 @@ index 000000000..a219d733a
 +		}
 +		other = (unsigned) sio->selfId - 1;
 +	}
-+	if (!(sio->received & (1u << other))) {
-+		return empty;
-+	}
-+	return sio->normalData[other];
++	return _counted(sio, other) ? sio->words[other] : empty;
 +}
 +
 +static uint8_t _finishNormal8(struct GBASIODriver* driver) {
@@ -2002,10 +2219,10 @@ index 000000000..a219d733a
 +}
 diff --git a/src/platform/libretro/link_gba.h b/src/platform/libretro/link_gba.h
 new file mode 100644
-index 000000000..4fb8e06d5
+index 000000000..1f6b3f6b8
 --- /dev/null
 +++ b/src/platform/libretro/link_gba.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,101 @@
 +/* Copyright (c) 2026 Multitap
 + *
 + * This Source Code Form is subject to the terms of the Mozilla Public
@@ -2032,6 +2249,17 @@ index 000000000..4fb8e06d5
 + *                   console on the external clock sends it when it arms.
 + *   LINES (4):      RCNT's low byte (the general-purpose lines), a token.
 + *   STATE_ACK (5):  1 for a MODE, 2 for LINES; the token acknowledged.
++ * Multitap's additions, in fields RetroXR's driver leaves at 0 and in a new
++ * kind, so that both ends of a transfer follow one verdict, the clocking
++ * console's, never their own timing:
++ *   XFER_START:     second word = VERDICT (bit 31) | the slots counted in the
++ *                   transfer (bits 0-3) | the transfer's number (bits 8-30).
++ *   XFER_DATA:      second word = the sender's transfer number: the transfer
++ *                   it belongs to, or in normal mode the last one it saw.
++ *   XFER_VERDICT (8, normal mode): the word the clocking console took from a
++ *                   counted peer; second word = slot | number << 8.
++ * Every console counts the transfers; a START whose number is not the next
++ * one is logged as "Link cable: desync at transfer N".
 + * Their driver was written for an earlier draft of the interface, which
 + * handed messages over on arrival; this one is written for version 1, where a
 + * message is applied at its landing tick. */
@@ -2070,9 +2298,23 @@ index 000000000..4fb8e06d5
 +	bool armedSent;
 +	uint32_t armedWord;
 +	uint64_t finishTick;
-+	uint16_t multiData[MAX_GBAS];
-+	uint32_t normalData[MAX_GBAS];
-+	uint32_t received;
++
++	/* The running transfer number, the same on every console: the last
++	 * transfer started. Synced once a START has carried one. */
++	uint32_t transferNumber;
++	bool numberSynced;
++	/* The transfer in flight: who clocks it, whether its START carried a
++	 * verdict, and the slots the verdict counted. */
++	int clocker;
++	bool verdict;
++	uint32_t mask;
++	/* The words the transfer moves, by slot. */
++	uint32_t words[MAX_GBAS];
++	uint32_t wordsSeen;
++	/* Normal mode: the armed peers' words that landed since the last
++	 * transfer, which the clocking console counts at its start. */
++	uint32_t candidates[MAX_GBAS];
++	uint32_t candidatesSeen;
 +};
 +
 +void GBALinkSIOCreate(struct GBALinkSIO* sio, struct LinkPort* port);
