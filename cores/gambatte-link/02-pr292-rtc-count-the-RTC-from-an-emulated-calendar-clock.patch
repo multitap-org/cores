@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Tue, 17 Nov 2026 10:23:08 -0800
+Subject: [PATCH] rtc: count the RTC from an emulated calendar clock
+
+The MBC3 and HuC3 clocks read std::time(0) on every latch and
+register write. Read a clock owned by the cartridge instead. Once
+a frontend sets it, it advances by emulated time and is kept in
+savestates; until then it returns std::time(0), so nothing changes
+for existing frontends. GB::clearCalendarTime returns it to the host
+clock, since a GB outlives the content it ran.
+
+Savestates keep their size: the clock is stored in the state fields
+of the RTC chip the cartridge lacks (HuC3 or MBC3), which earlier
+builds leave at zero. Their states load as having no clock, and
+states from this build still load in earlier ones.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/include/gambatte.h       | 11 ++++
+ libgambatte/src/gambatte-memory.h    |  2 +
+ libgambatte/src/gambatte.cpp         | 49 ++++++++++++++++-
+ libgambatte/src/initstate.cpp        | 10 ++--
+ libgambatte/src/initstate.h          |  2 +-
+ libgambatte/src/mem/calendar_clock.h | 80 ++++++++++++++++++++++++++++
+ libgambatte/src/mem/cartridge.cpp    |  2 +
+ libgambatte/src/mem/cartridge.h      |  4 +-
+ libgambatte/src/mem/huc3.cpp         |  9 ++--
+ libgambatte/src/mem/huc3.h           |  5 +-
+ libgambatte/src/mem/rtc.cpp          | 21 ++++----
+ libgambatte/src/mem/rtc.h            |  5 +-
+ libgambatte/src/savestate.h          |  9 +++-
+ 13 files changed, 183 insertions(+), 26 deletions(-)
+ create mode 100644 libgambatte/src/mem/calendar_clock.h
+
+diff --git a/libgambatte/include/gambatte.h b/libgambatte/include/gambatte.h
+index 7e5c43b..035d952 100644
+--- a/libgambatte/include/gambatte.h
++++ b/libgambatte/include/gambatte.h
+@@ -80,6 +80,17 @@ public:
+ 	  * Equivalent to reloading a ROM image, or turning a Game Boy Color off and on again.
+ 	  */
+ 	void reset();
++
++	/** Sets the calendar time the MBC3 and HuC3 clocks read, in seconds and nanoseconds
++	  * since 1970. Until the first call they read the host clock.
++	  */
++	void setCalendarTime(uint64_t sec, unsigned long nsec);
++
++	/** Returns the MBC3 and HuC3 clocks to the host clock, as before the first setCalendarTime. */
++	void clearCalendarTime();
++
++	/** While running, a time set with setCalendarTime advances with emulated time. */
++	void setCalendarClockRunning(bool running);
+ 	
+ 	/** @param palNum 0 <= palNum < 3. One of BG_PALETTE, SP1_PALETTE and SP2_PALETTE.
+ 	  * @param colorNum 0 <= colorNum < 4
+diff --git a/libgambatte/src/gambatte-memory.h b/libgambatte/src/gambatte-memory.h
+index d82ca85..a02b97c 100644
+--- a/libgambatte/src/gambatte-memory.h
++++ b/libgambatte/src/gambatte-memory.h
+@@ -176,6 +176,8 @@ public:
+       sachenLockCounter_ = cart_.sachenLockCounterPtr();
+    }
+    void onSachenUnlock() { cart_.onSachenUnlock(); }
++   bool isHuC3() const { return cart_.isHuC3(); }
++   CalendarClock &calendarClock() { return cart_.calendarClock(); }
+ 
+ private:
+ 	Cartridge cart_;
+diff --git a/libgambatte/src/gambatte.cpp b/libgambatte/src/gambatte.cpp
+index 5e1f952..a087a5f 100644
+--- a/libgambatte/src/gambatte.cpp
++++ b/libgambatte/src/gambatte.cpp
+@@ -49,6 +49,7 @@ long GB::runFor(gambatte::video_pixel_t *const videoBuf, const int pitch,
+ 	p_->cpu.setSoundBuffer(soundBuf, soundBufSize);
+ 	const long cyclesSinceBlit = p_->cpu.runFor(samples * 2);
+ 	samples = p_->cpu.fillSoundBuffer();
++	p_->cpu.mem_.calendarClock().advance(samples);
+ 	
+ 	return cyclesSinceBlit < 0 ? cyclesSinceBlit : static_cast<long>(samples) - (cyclesSinceBlit >> 1);
+ }
+@@ -57,7 +58,7 @@ void GB::Priv::full_init(bool const clearSram) {
+    SaveState state;
+    
+    cpu.setStatePtrs(state);
+-   setInitState(state, cpu.isCgb(), gbaCgbMode, clearSram);
++   setInitState(state, cpu.isCgb(), gbaCgbMode, cpu.mem_.calendarClock().now(), clearSram);
+    
+    cpu.mem_.bootloader.reset();
+    cpu.mem_.bootloader.set_address_space_start((void*)cpu.rombank0_ptr());
+@@ -95,6 +96,19 @@ void GB::reset() {
+    p_->full_init(false);
+ }
+ 
++void GB::setCalendarTime(uint64_t const sec, unsigned long const nsec) {
++   p_->cpu.mem_.calendarClock().set(sec,
++         static_cast<unsigned long>(uint64_t(nsec) * CalendarClock::samples_per_sec / 1000000000));
++}
++
++void GB::clearCalendarTime() {
++   p_->cpu.mem_.calendarClock().clear();
++}
++
++void GB::setCalendarClockRunning(bool const running) {
++   p_->cpu.mem_.calendarClock().setRunning(running);
++}
++
+ void GB::setInputGetter(InputGetter *getInput) {
+ 	p_->cpu.setInputGetter(getInput);
+ }
+@@ -142,11 +156,43 @@ void GB::setDmgPaletteColor(unsigned palNum, unsigned colorNum, unsigned rgb32)
+ 	p_->cpu.setDmgPaletteColor(palNum, colorNum, rgb32);
+ }
+ 
++/* A cartridge has the MBC3 RTC or the HuC3 chip, not both. The calendar
++ * clock rides in state fields of the chip it lacks, which earlier builds
++ * leave 0 (no clock), so states keep their size. */
++static void packCalendar(SaveState &state, bool const huc3) {
++   unsigned long const sec = state.calendar.sec;
++
++   if (huc3) {
++      state.rtc.dataDh   = sec >> 24 & 0xFF;
++      state.rtc.dataDl   = sec >> 16 & 0xFF;
++      state.rtc.dataH    = sec >> 8 & 0xFF;
++      state.rtc.dataM    = sec & 0xFF;
++      state.rtc.haltTime = state.calendar.samples;
++   } else {
++      state.huc3.dataTime    = sec;
++      state.huc3.writingTime = state.calendar.samples;
++   }
++}
++
++static void unpackCalendar(SaveState &state, bool const huc3) {
++   if (huc3) {
++      state.calendar.sec = static_cast<unsigned long>(state.rtc.dataDh) << 24
++         | static_cast<unsigned long>(state.rtc.dataDl) << 16
++         | static_cast<unsigned long>(state.rtc.dataH) << 8
++         | state.rtc.dataM;
++      state.calendar.samples = state.rtc.haltTime;
++   } else {
++      state.calendar.sec     = state.huc3.dataTime;
++      state.calendar.samples = state.huc3.writingTime;
++   }
++}
++
+ bool GB::loadState(const void *data, size_t size) {
+    SaveState state;
+    p_->cpu.setStatePtrs(state);
+ 
+    if (StateSaver::loadState(state, data, size)) {
++      unpackCalendar(state, p_->cpu.mem_.isHuC3());
+       p_->cpu.loadState(state);
+       p_->cpu.mem_.bootloader.choosebank(state.mem.ioamhram.get()[0x150] != 0xFF);
+       return true;
+@@ -158,6 +204,7 @@ void GB::saveState(void *data) {
+    SaveState state;
+    p_->cpu.setStatePtrs(state);
+    p_->cpu.saveState(state);
++   packCalendar(state, p_->cpu.mem_.isHuC3());
+    StateSaver::saveState(state, data);
+ }
+ 
+diff --git a/libgambatte/src/initstate.cpp b/libgambatte/src/initstate.cpp
+index 21c6ddf..3de0f86 100644
+--- a/libgambatte/src/initstate.cpp
++++ b/libgambatte/src/initstate.cpp
+@@ -22,7 +22,6 @@
+ #include "sound/sound_unit.h"
+ #include <algorithm>
+ #include <cstring>
+-#include <ctime>
+ 
+ namespace {
+ 
+@@ -1147,7 +1146,7 @@ static void setInitialDmgIoamhram(unsigned char ioamhram[]) {
+ 
+ } // anon namespace
+ 
+-void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbMode, bool const clearSram) {
++void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbMode, unsigned long const rtcNow, bool const clearSram) {
+ 	static unsigned char const cgbObjpDump[0x40] = {
+ 		0x00, 0x00, 0xF2, 0xAB,
+ 		0x61, 0xC2, 0xD9, 0xBA,
+@@ -1336,7 +1335,7 @@ void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbM
+ 	state.spu.ch4.nr4 = 0;
+ 	state.spu.ch4.master = false;
+ 
+-	state.rtc.baseTime = std::time(0);
++	state.rtc.baseTime = rtcNow;
+ 	state.rtc.haltTime = state.rtc.baseTime;
+ 	state.rtc.dataDh = 0;
+ 	state.rtc.dataDl = 0;
+@@ -1345,7 +1344,7 @@ void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbM
+ 	state.rtc.dataS = 0;
+ 	state.rtc.lastLatchData = false;
+ 
+-	state.huc3.baseTime = std::time(0);
++	state.huc3.baseTime = rtcNow;
+ 	state.huc3.haltTime = state.huc3.baseTime;
+ 	state.huc3.dataTime = 0;
+ 	state.huc3.writingTime = 0;
+@@ -1355,4 +1354,7 @@ void gambatte::setInitState(SaveState &state, bool const cgb, bool const gbaCgbM
+ 	state.huc3.ramValue = 1;
+ 	state.huc3.modeflag = 2; // huc3_none
+ 	state.huc3.irReceivingPulse = false;
++
++	state.calendar.sec = 0;
++	state.calendar.samples = 0;
+ }
+diff --git a/libgambatte/src/initstate.h b/libgambatte/src/initstate.h
+index 2bf3ef7..66b8ef8 100644
+--- a/libgambatte/src/initstate.h
++++ b/libgambatte/src/initstate.h
+@@ -25,7 +25,7 @@ namespace gambatte {
+  * read as 0xFF). Pass false from a soft-reset path so battery-
+  * backed cartridge RAM survives the reset, matching real
+  * hardware behavior. */
+-void setInitState(struct SaveState &state, bool cgb, bool gbaCgbMode, bool clearSram = true);
++void setInitState(struct SaveState &state, bool cgb, bool gbaCgbMode, unsigned long rtcNow, bool clearSram = true);
+ }
+ 
+ #endif
+diff --git a/libgambatte/src/mem/calendar_clock.h b/libgambatte/src/mem/calendar_clock.h
+new file mode 100644
+index 0000000..37122e1
+--- /dev/null
++++ b/libgambatte/src/mem/calendar_clock.h
+@@ -0,0 +1,80 @@
++#ifndef CALENDAR_CLOCK_H
++#define CALENDAR_CLOCK_H
++
++#include "../savestate.h"
++#include <ctime>
++#include <stdint.h>
++
++namespace gambatte
++{
++
++   /* The calendar time the RTC chips read. Until a frontend sets it, it is
++    * the host clock; once set, it advances by emulated time. */
++   class CalendarClock
++   {
++      public:
++         enum { samples_per_sec = 2097152 };
++
++         CalendarClock()
++            : sec_(0),
++            samples_(0),
++            set_(false),
++            running_(true)
++         {
++         }
++
++         uint64_t now() const
++         {
++            return set_ ? sec_ : std::time(0);
++         }
++
++         void set(const uint64_t sec, const unsigned long samples)
++         {
++            sec_     = sec;
++            samples_ = samples;
++            set_     = true;
++         }
++
++         void clear()
++         {
++            set_     = false;
++            running_ = true;
++         }
++
++         void setRunning(const bool running)
++         {
++            running_ = running;
++         }
++
++         void advance(const unsigned long samples)
++         {
++            if (!set_ || !running_)
++               return;
++
++            samples_ += samples;
++            sec_     += samples_ / samples_per_sec;
++            samples_ %= samples_per_sec;
++         }
++
++         void saveState(SaveState &state) const
++         {
++            state.calendar.sec     = set_ ? sec_ : 0;
++            state.calendar.samples = set_ ? samples_ : 0;
++         }
++
++         void loadState(const SaveState &state)
++         {
++            if (state.calendar.sec)
++               set(state.calendar.sec, state.calendar.samples);
++         }
++
++      private:
++         uint64_t sec_;
++         unsigned long samples_;
++         bool set_;
++         bool running_;
++   };
++
++}
++
++#endif
+diff --git a/libgambatte/src/mem/cartridge.cpp b/libgambatte/src/mem/cartridge.cpp
+index eca046e..16a3976 100644
+--- a/libgambatte/src/mem/cartridge.cpp
++++ b/libgambatte/src/mem/cartridge.cpp
+@@ -750,6 +750,7 @@ namespace gambatte
+       mbc->saveState(state.mem);
+       rtc_.saveState(state);
+       huc3_.saveState(state);
++      clock_.saveState(state);
+    }
+ 
+    void Cartridge::loadState(const SaveState &state)
+@@ -757,6 +758,7 @@ namespace gambatte
+       huc3_.loadState(state);
+       rtc_.loadState(state);
+       mbc->loadState(state.mem);
++      clock_.loadState(state);
+    }
+ 
+    /* Note: a previous helper named enforce8bit() iterated every
+diff --git a/libgambatte/src/mem/cartridge.h b/libgambatte/src/mem/cartridge.h
+index 528b271..7b30fe5 100644
+--- a/libgambatte/src/mem/cartridge.h
++++ b/libgambatte/src/mem/cartridge.h
+@@ -55,7 +55,7 @@ namespace gambatte
+    class Cartridge
+    {
+       public:
+-         Cartridge() : isSachen_(false) {}
++         Cartridge() : rtc_(clock_), huc3_(clock_), isSachen_(false) {}
+          void setStatePtrs(SaveState &);
+          void saveState(SaveState &) const;
+          void loadState(const SaveState &);
+@@ -152,6 +152,7 @@ namespace gambatte
+          bool isHuC3() const { return huc3_.isHuC3(); }
+          unsigned char HuC3Read(unsigned p, unsigned long const cc) { return huc3_.read(p, cc); }
+          void HuC3Write(unsigned p, unsigned data) { huc3_.write(p, data); }
++         CalendarClock &calendarClock() { return clock_; }
+ 
+          /* Sachen MMC1 (unlicensed mapper used by Sachen 4-in-1 etc.):
+           * the cartridge header is bit-scrambled and a "locked" boot
+@@ -203,6 +204,7 @@ namespace gambatte
+             }
+          };
+          MemPtrs memptrs_;
++         CalendarClock clock_;
+          Rtc rtc_;
+          HuC3Chip huc3_;
+          /* True only when the loaded ROM was identified as a Sachen
+diff --git a/libgambatte/src/mem/huc3.cpp b/libgambatte/src/mem/huc3.cpp
+index 74e4224..2d33283 100644
+--- a/libgambatte/src/mem/huc3.cpp
++++ b/libgambatte/src/mem/huc3.cpp
+@@ -22,8 +22,9 @@
+ 
+ namespace gambatte {
+ 
+-HuC3Chip::HuC3Chip()
+-: baseTime_(0)
++HuC3Chip::HuC3Chip(CalendarClock const &clock)
++: clock_(clock)
++, baseTime_(0)
+ , haltTime_(0)
+ , dataTime_(0)
+ , writingTime_(0)
+@@ -39,7 +40,7 @@ HuC3Chip::HuC3Chip()
+ }
+ 
+ void HuC3Chip::doLatch() {
+-	uint64_t tmp = (halted_ ? haltTime_ : std::time(0)) - baseTime_;
++	uint64_t tmp = (halted_ ? haltTime_ : clock_.now()) - baseTime_;
+     
+     unsigned minute = (tmp / 60) % 1440;
+     unsigned day = (tmp / 86400) & 0xFFF;
+@@ -181,7 +182,7 @@ void HuC3Chip::write(unsigned p, unsigned data) {
+ void HuC3Chip::updateTime() {
+     unsigned minute = (writingTime_ & 0xFFF) % 1440;
+     unsigned day = (writingTime_ & 0xFFF000) >> 12;
+-    baseTime_ = std::time(0) - minute*60 - day*86400;
++    baseTime_ = clock_.now() - minute*60 - day*86400;
+     haltTime_ = baseTime_;
+     
+ }
+diff --git a/libgambatte/src/mem/huc3.h b/libgambatte/src/mem/huc3.h
+index 3fd1f39..5ca6c4d 100644
+--- a/libgambatte/src/mem/huc3.h
++++ b/libgambatte/src/mem/huc3.h
+@@ -26,7 +26,7 @@ enum
+     HUC3_NONE = 2
+ };
+ 
+-#include <ctime>
++#include "calendar_clock.h"
+ #include <stdint.h>
+ 
+ namespace gambatte {
+@@ -35,7 +35,7 @@ struct SaveState;
+ 
+ class HuC3Chip {
+ public:
+-	HuC3Chip();
++	explicit HuC3Chip(CalendarClock const &clock);
+ 	uint64_t baseTime() const { return baseTime_; }
+ 	void setBaseTime(uint64_t baseTime) { baseTime_ = baseTime; }
+ 
+@@ -57,6 +57,7 @@ public:
+ 	void write(unsigned p, unsigned data);
+ 
+ private:
++	CalendarClock const &clock_;
+ 	uint64_t baseTime_;
+ 	uint64_t haltTime_;
+ 	unsigned dataTime_;
+diff --git a/libgambatte/src/mem/rtc.cpp b/libgambatte/src/mem/rtc.cpp
+index 765300b..fa0fec8 100644
+--- a/libgambatte/src/mem/rtc.cpp
++++ b/libgambatte/src/mem/rtc.cpp
+@@ -22,8 +22,9 @@
+ namespace gambatte
+ {
+ 
+-   Rtc::Rtc()
+-      : activeData_(NULL),
++   Rtc::Rtc(const CalendarClock &clock)
++      : clock_(clock),
++      activeData_(NULL),
+       activeSet_(NULL),
+       baseTime_(0),
+       haltTime_(0),
+@@ -40,7 +41,7 @@ namespace gambatte
+ 
+    void Rtc::doLatch()
+    {
+-      uint64_t tmp = ((dataDh_ & 0x40) ? haltTime_ : std::time(0)) - baseTime_;
++      uint64_t tmp = ((dataDh_ & 0x40) ? haltTime_ : clock_.now()) - baseTime_;
+ 
+       while (tmp > 0x1FF * 86400)
+       {
+@@ -123,7 +124,7 @@ namespace gambatte
+ 
+    void Rtc::setDh(const unsigned new_dh)
+    {
+-      const uint64_t unixtime     = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
++      const uint64_t unixtime     = (dataDh_ & 0x40) ? haltTime_ : clock_.now();
+       const uint64_t old_highdays = ((unixtime - baseTime_) / 86400) & 0x100;
+       baseTime_                   += old_highdays * 86400;
+       baseTime_                   -= ((new_dh & 0x1) << 8) * 86400;
+@@ -131,15 +132,15 @@ namespace gambatte
+       if ((dataDh_ ^ new_dh) & 0x40)
+       {
+          if (new_dh & 0x40)
+-            haltTime_ = std::time(0);
++            haltTime_ = clock_.now();
+          else
+-            baseTime_ += std::time(0) - haltTime_;
++            baseTime_ += clock_.now() - haltTime_;
+       }
+    }
+ 
+    void Rtc::setDl(const unsigned new_lowdays)
+    {
+-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
++      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : clock_.now();
+       const uint64_t old_lowdays = ((unixtime - baseTime_) / 86400) & 0xFF;
+       baseTime_ += old_lowdays * 86400;
+       baseTime_ -= new_lowdays * 86400;
+@@ -147,7 +148,7 @@ namespace gambatte
+ 
+    void Rtc::setH(const unsigned new_hours)
+    {
+-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
++      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : clock_.now();
+       const uint64_t old_hours = ((unixtime - baseTime_) / 3600) % 24;
+       baseTime_ += old_hours * 3600;
+       baseTime_ -= new_hours * 3600;
+@@ -155,7 +156,7 @@ namespace gambatte
+ 
+    void Rtc::setM(const unsigned new_minutes)
+    {
+-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
++      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : clock_.now();
+       const uint64_t old_minutes = ((unixtime - baseTime_) / 60) % 60;
+       baseTime_ += old_minutes * 60;
+       baseTime_ -= new_minutes * 60;
+@@ -163,7 +164,7 @@ namespace gambatte
+ 
+    void Rtc::setS(const unsigned new_seconds)
+    {
+-      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : std::time(0);
++      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : clock_.now();
+       baseTime_ += (unixtime - baseTime_) % 60;
+       baseTime_ -= new_seconds;
+    }
+diff --git a/libgambatte/src/mem/rtc.h b/libgambatte/src/mem/rtc.h
+index 6dc8f57..69971ad 100644
+--- a/libgambatte/src/mem/rtc.h
++++ b/libgambatte/src/mem/rtc.h
+@@ -19,7 +19,7 @@
+ #ifndef RTC_H
+ #define RTC_H
+ 
+-#include <ctime>
++#include "calendar_clock.h"
+ #include <stdint.h>
+ 
+ namespace gambatte
+@@ -30,7 +30,7 @@ namespace gambatte
+    class Rtc
+    {
+       public:
+-         Rtc();
++         explicit Rtc(const CalendarClock &clock);
+ 
+          const unsigned char* getActive() const
+          {
+@@ -76,6 +76,7 @@ namespace gambatte
+          }
+ 
+       private:
++         const CalendarClock &clock_;
+          unsigned char *activeData_;
+          void (Rtc::*activeSet_)(unsigned);
+          uint64_t baseTime_;
+diff --git a/libgambatte/src/savestate.h b/libgambatte/src/savestate.h
+index 0fe51b4..0502d1d 100644
+--- a/libgambatte/src/savestate.h
++++ b/libgambatte/src/savestate.h
+@@ -36,7 +36,7 @@ struct SaveState {
+ 		void set(T *p, std::size_t size) { ptr = p; size_ = size; }
+ 
+ 		friend class SaverList;
+-		friend void setInitState(SaveState &, bool, bool, bool);
++		friend void setInitState(SaveState &, bool, bool, unsigned long, bool);
+ 
+ 	private:
+ 		T *ptr;
+@@ -222,6 +222,13 @@ struct SaveState {
+ 		unsigned char modeflag;
+ 		bool irReceivingPulse;
+ 	} huc3;
++
++	// No labels of its own: GB::saveState puts it in the fields of the
++	// RTC chip the cartridge lacks.
++	struct Calendar {
++		unsigned long sec;
++		unsigned long samples;
++	} calendar;
+ };
+ 
+ }
+-- 
+2.53.0
+

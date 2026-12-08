@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Tue, 17 Nov 2026 07:01:56 -0800
+Subject: [PATCH] rtc: clamp a negative elapsed time to zero
+
+When the clock was earlier than the RTC base time, as with a host
+clock set back or a frontend date before the .rtc file's timestamp,
+the elapsed time wrapped around and doLatch spun in its 511-day
+carry loop for minutes. Read the RTC as zero until the clock
+reaches the base time. The .rtc format is unchanged.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/mem/rtc.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libgambatte/src/mem/rtc.cpp b/libgambatte/src/mem/rtc.cpp
+index fa0fec8..488485e 100644
+--- a/libgambatte/src/mem/rtc.cpp
++++ b/libgambatte/src/mem/rtc.cpp
+@@ -41,7 +41,9 @@ namespace gambatte
+ 
+    void Rtc::doLatch()
+    {
+-      uint64_t tmp = ((dataDh_ & 0x40) ? haltTime_ : clock_.now()) - baseTime_;
++      const uint64_t unixtime = (dataDh_ & 0x40) ? haltTime_ : clock_.now();
++      /* A time before baseTime_ would wrap and spin the carry loop below. */
++      uint64_t tmp = unixtime < baseTime_ ? 0 : unixtime - baseTime_;
+ 
+       while (tmp > 0x1FF * 86400)
+       {
+-- 
+2.53.0
+

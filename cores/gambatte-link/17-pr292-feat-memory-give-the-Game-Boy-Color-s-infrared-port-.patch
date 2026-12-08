@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan McClelland <rymcclel@gmail.com>
+Date: Tue, 13 Oct 2026 19:58:22 +0700
+Subject: [PATCH] feat(memory): give the Game Boy Color's infrared port a far
+ end
+
+RP, 0xFF56, was a byte that kept what was written to it. It is an LED and a
+photodiode: bit 0 lights the LED, and bit 1 reads 0 while light falls on the
+receiver, provided bits 6 and 7 have switched the receiver on. There is no
+clock, no shift register and no interrupt, so every protocol over it is the
+game flashing the one and timing the other.
+
+InfraredIO is the hook for whoever stands at the other end, beside SerialIO and
+under the same HAVE_NETWORK guard. Memory tells it when RP is written and asks
+it, on a read with the receiver on, whether the port is lit -- both with the
+cycle the access happened on. It is also told where the cycle counter stands at
+the start of every run, because the counter is rebased between runs and never
+inside one and a flash is told from a longer flash by tens of microseconds; and
+it is told what RP holds after a reset or a loaded state, which replace the
+register without the guest writing it.
+
+With nothing installed the port behaves exactly as it did: the register keeps
+what was written and the receiver sees the dark.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/include/gambatte.h      |  4 +++
+ libgambatte/src/cpu.h               |  5 +++
+ libgambatte/src/gambatte-memory.cpp | 35 +++++++++++++++++-
+ libgambatte/src/gambatte-memory.h   |  3 ++
+ libgambatte/src/gambatte.cpp        |  4 +++
+ libgambatte/src/infrared_io.h       | 55 +++++++++++++++++++++++++++++
+ 6 files changed, 105 insertions(+), 1 deletion(-)
+ create mode 100644 libgambatte/src/infrared_io.h
+
+diff --git a/libgambatte/include/gambatte.h b/libgambatte/include/gambatte.h
+index 035d952..dbf2eb6 100644
+--- a/libgambatte/include/gambatte.h
++++ b/libgambatte/include/gambatte.h
+@@ -22,6 +22,7 @@
+ #include "inputgetter.h"
+ #ifdef HAVE_NETWORK
+ #include "serial_io.h"
++#include "infrared_io.h"
+ #endif
+ #include "gbint.h"
+ #include <string>
+@@ -106,6 +107,9 @@ public:
+ #ifdef HAVE_NETWORK
+ 	/** Sets the callback used for transferring serial data. */
+ 	void setSerialIO(SerialIO *serial_io);
++
++	/** Sets the far end of the Game Boy Color's infrared port. */
++	void setInfraredIO(InfraredIO *infrared_io);
+ #endif
+ 	
+ 	/** Sets the directory used for storing save data. The default is the same directory as the ROM Image file. */
+diff --git a/libgambatte/src/cpu.h b/libgambatte/src/cpu.h
+index 76c29de..720ce94 100644
+--- a/libgambatte/src/cpu.h
++++ b/libgambatte/src/cpu.h
+@@ -27,6 +27,7 @@ namespace gambatte {
+ 
+ #ifdef HAVE_NETWORK
+ class SerialIO;
++class InfraredIO;
+ #endif
+ 
+ class CPU {
+@@ -69,6 +70,10 @@ public:
+ 	void setSerialIO(SerialIO *serial_io) {
+ 		mem_.setSerialIO(serial_io);
+ 	}
++
++	void setInfraredIO(InfraredIO *infrared_io) {
++		mem_.setInfraredIO(infrared_io);
++	}
+ #endif
+ 
+ 	void setSaveDir(std::string const &sdir) {
+diff --git a/libgambatte/src/gambatte-memory.cpp b/libgambatte/src/gambatte-memory.cpp
+index 50eb9aa..4edfe6f 100644
+--- a/libgambatte/src/gambatte-memory.cpp
++++ b/libgambatte/src/gambatte-memory.cpp
+@@ -22,6 +22,9 @@
+ #include "sound.h"
+ #include "video.h"
+ #include "bootloader.h"
++#ifdef HAVE_NETWORK
++#include "infrared_io.h"
++#endif
+ #include <cstring>
+ 
+ namespace gambatte {
+@@ -34,6 +37,7 @@ Memory::Memory(Interrupter const &interrupter) :
+    getInput_(0)
+ #ifdef HAVE_NETWORK
+ , serial_io_(0)
++, infrared_io_(0)
+ #endif
+ , divLastUpdate_(0)
+ , lastOamDmaUpdate_(disabled_time)
+@@ -121,6 +125,14 @@ void Memory::loadState(SaveState const &state) {
+                               )
+ 	           : 8;
+ 
++#ifdef HAVE_NETWORK
++	// A reset and a loaded state both come through here, and both replace RP
++	// without the guest writing it. An LED left lit in the other machine's
++	// eyes by a register that no longer says so would stay lit for ever.
++	if (infrared_io_ != 0)
++		infrared_io_->restored(isCgb() ? ioamhram_[0x156] : 0);
++#endif
++
+ 	cart_.setVrambank(ioamhram_[0x14F] & isCgb());
+ 	cart_.setOamDmaSrc(oam_dma_src_off);
+ 	cart_.setWrambank(isCgb() && (ioamhram_[0x170] & 0x07) ? ioamhram_[0x170] & 0x07 : 1);
+@@ -162,6 +174,11 @@ void Memory::setEndtime(unsigned long cc, unsigned long inc) {
+ 		                                   + (70224 << is_doublespeed));
+ 
+ 	intreq_.setEventTime<intevent_end>(cc + (inc << is_doublespeed));
++
++#ifdef HAVE_NETWORK
++	if (infrared_io_ != 0)
++		infrared_io_->begin(cc, is_doublespeed != 0);
++#endif
+ }
+ 
+ #ifdef HAVE_NETWORK
+@@ -631,6 +648,17 @@ unsigned Memory::nontrivial_ff_read(unsigned const p, unsigned long const cc) {
+ 		return ioamhram_[0x141] | lcd_.getStat(ioamhram_[0x145], cc);
+ 	case 0x44:
+ 		return lcd_.getLyReg(cc);
++#ifdef HAVE_NETWORK
++	case 0x56:
++		// Bit 1 is the photodiode, and reads 0 while it is lit -- but only with
++		// the receiver switched on, which takes both of bits 6 and 7. Everything
++		// else is the register as written.
++		if (infrared_io_ != 0 && isCgb() && (ioamhram_[0x156] & 0xC0) == 0xC0
++				&& infrared_io_->lit(cc, isDoubleSpeed()))
++			return ioamhram_[0x156] & ~2u;
++
++		break;
++#endif
+ 	case 0x69:
+ 		return lcd_.cgbBgColorRead(ioamhram_[0x168] & 0x3F, cc);
+ 	case 0x6B:
+@@ -1114,8 +1142,13 @@ void Memory::nontrivial_ff_write(unsigned const p, unsigned data, unsigned long
+ 
+ 		return;
+ 	case 0x56:
+-		if (isCgb())
++		if (isCgb()) {
+ 			ioamhram_[0x156] = data | 0x3E;
++#ifdef HAVE_NETWORK
++			if (infrared_io_ != 0)
++				infrared_io_->write(cc, isDoubleSpeed(), data);
++#endif
++		}
+ 
+ 		return;
+ 	case 0x68:
+diff --git a/libgambatte/src/gambatte-memory.h b/libgambatte/src/gambatte-memory.h
+index a02b97c..c2e31d4 100644
+--- a/libgambatte/src/gambatte-memory.h
++++ b/libgambatte/src/gambatte-memory.h
+@@ -31,6 +31,7 @@ namespace gambatte {
+ class InputGetter;
+ #ifdef HAVE_NETWORK
+ class SerialIO;
++class InfraredIO;
+ #endif
+ 
+ class Memory {
+@@ -138,6 +139,7 @@ public:
+ 	void setInputGetter(InputGetter *getInput) { getInput_ = getInput; }
+ #ifdef HAVE_NETWORK
+ 	void setSerialIO(SerialIO* serial_io) { serial_io_ = serial_io; }
++	void setInfraredIO(InfraredIO* infrared_io) { infrared_io_ = infrared_io; }
+ #endif
+ 	void setEndtime(unsigned long cc, unsigned long inc);
+ 	void setSoundBuffer(uint_least32_t *buf, std::size_t size) { psg_.setBuffer(buf, size); }
+@@ -192,6 +194,7 @@ private:
+ 	unsigned char serialize_value_;
+ 	bool serialize_is_fastcgb_;
+ 	SerialIO *serial_io_;
++	InfraredIO *infrared_io_;
+ #endif
+ 	InputGetter *getInput_;
+ 	unsigned long divLastUpdate_;
+diff --git a/libgambatte/src/gambatte.cpp b/libgambatte/src/gambatte.cpp
+index 734e73b..f7a0fad 100644
+--- a/libgambatte/src/gambatte.cpp
++++ b/libgambatte/src/gambatte.cpp
+@@ -126,6 +126,10 @@ void GB::setBootloaderGetter(bool (*getter)(void* userdata, bool isgbc, uint8_t*
+ void GB::setSerialIO(SerialIO *serial_io) {
+ 	p_->cpu.setSerialIO(serial_io);
+ }
++
++void GB::setInfraredIO(InfraredIO *infrared_io) {
++	p_->cpu.setInfraredIO(infrared_io);
++}
+ #endif
+ 
+ void *GB::savedata_ptr() { return p_->cpu.savedata_ptr(); }
+diff --git a/libgambatte/src/infrared_io.h b/libgambatte/src/infrared_io.h
+new file mode 100644
+index 0000000..2dcb1c9
+--- /dev/null
++++ b/libgambatte/src/infrared_io.h
+@@ -0,0 +1,55 @@
++#ifndef INFRARED_IO_H
++#define INFRARED_IO_H
++
++namespace gambatte {
++
++/** The far end of the Game Boy Color's infrared port.
++  *
++  * RP, 0xFF56, is an LED and a photodiode and nothing else: bit 0 lights the
++  * LED, and bit 1 reads 0 while light is falling on the receiver, provided bits
++  * 6 and 7 have switched the receiver on. There is no clock, no shift register
++  * and no interrupt -- every protocol spoken over it is bit-banged by the game,
++  * which times the other machine's flashes against its own timer. So what has
++  * to cross is only WHEN the LED changed, and what has to be answered is only
++  * whether, at this cycle, anybody's is lit.
++  *
++  * With nothing installed the port behaves as it always has: the register keeps
++  * what was written and the receiver sees the dark.
++  */
++class InfraredIO
++{
++	public:
++		virtual ~InfraredIO() {}
++
++		/** A run of emulation is starting, with the cycle counter at `cc`.
++		  *
++		  * The counter is rebased between runs and never inside one, so this is
++		  * the one reading an implementation can measure the rest of the run
++		  * from. Without it the first access of a run has nothing to be timed
++		  * against, and a flash is told apart from a longer flash by tens of
++		  * microseconds.
++		  *
++		  * @param cc cycle counter, in CPU cycles since the last rebase
++		  * @param doubleSpeed whether a CPU cycle is currently a half-length one
++		  */
++		virtual void begin(unsigned long cc, bool doubleSpeed) = 0;
++
++		/** RP has just been written.
++		  *
++		  * @param rp the value written, whose bit 0 is the LED
++		  */
++		virtual void write(unsigned long cc, bool doubleSpeed, unsigned char rp) = 0;
++
++		/** Whether light is falling on the receiver at `cc`. Only asked while the
++		  * receiver is switched on. */
++		virtual bool lit(unsigned long cc, bool doubleSpeed) = 0;
++
++		/** RP as a reset or a loaded state left it. Not a write the guest made at
++		  * any moment on the clock, so it comes without one: the cycle counter
++		  * has just been replaced and says nothing about where the machine is. */
++		virtual void restored(unsigned char rp) = 0;
++};
++
++}
++
++#endif
+-- 
+2.53.0
+

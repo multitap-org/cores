@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan McClelland <rymcclel@gmail.com>
+Date: Thu, 20 Aug 2026 20:18:12 -0700
+Subject: [PATCH] serial: tell a SerialIO where the machine's clock stands
+
+A serial link over a socket needs nothing but the bytes: whichever end asks
+first waits for the other, and the wire has no shared clock to place a transfer
+on. A link that joins two emulated machines does need one, and it cannot work
+the moment out for itself -- check() and send() are called from wherever the
+guest happened to touch the port, with no timing in either signature.
+
+So SerialIO gains a tick(), called at every event boundary and again after SB or
+SC is written. Not pure, and a no-op by default, so NetSerial is untouched.
+
+The write case needs both readings. The one on the way in is of the register the
+guest is about to replace, so an implementation that published what this machine
+is offering would always be one write behind -- offering the byte before the one
+the game just loaded, which a link protocol survives for exactly one exchange.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/gambatte-memory.cpp | 27 +++++++++++++++++++++++----
+ libgambatte/src/serial_io.h         | 19 +++++++++++++++++++
+ 2 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/libgambatte/src/gambatte-memory.cpp b/libgambatte/src/gambatte-memory.cpp
+index 69d002c..ab90083 100644
+--- a/libgambatte/src/gambatte-memory.cpp
++++ b/libgambatte/src/gambatte-memory.cpp
+@@ -178,9 +178,19 @@ void Memory::startSerialTransfer(unsigned long cc, unsigned char data, bool fast
+ }
+ 
+ void Memory::checkSerial(unsigned long const cc) {
++	if (serial_io_ == 0)
++		return;
++
++	// Where the machine's clock stands, whether or not it is expecting
++	// anything. A serial link that has to agree a timeline with another
++	// machine needs this on every pass, not only on the passes where a
++	// transfer is already armed: it is how the two of them stay in step at
++	// all, and a machine that only spoke while it was waiting for a byte
++	// would hold up the one waiting for it.
++	serial_io_->tick(cc, isDoubleSpeed(), ioamhram_[0x101], ioamhram_[0x102]);
++
+ 	// Periodically checks if serial data is received
+-	if ((serial_io_ != 0) &&
+-		 ((ioamhram_[0x102] & 0x80) == 0x80) &&
++	if (((ioamhram_[0x102] & 0x80) == 0x80) &&
+ 		 (intreq_.eventTime(intevent_serial) == disabled_time)) {
+ 		unsigned char data;
+ 		bool fastCgb;
+@@ -191,8 +201,7 @@ void Memory::checkSerial(unsigned long const cc) {
+ }
+ #endif
+ 
+-void Memory::updateSerial(unsigned long const cc) {
+-	if (intreq_.eventTime(intevent_serial) != disabled_time) {
++void Memory::updateSerial(unsigned long const cc) {	if (intreq_.eventTime(intevent_serial) != disabled_time) {
+ 		if (intreq_.eventTime(intevent_serial) <= cc) {
+ #ifdef HAVE_NETWORK
+ 			bool fire = ((ioamhram_[0x102] & 0x80) == 0x80);
+@@ -1149,6 +1158,16 @@ void Memory::nontrivial_ff_write(unsigned const p, unsigned data, unsigned long
+ 	}
+ 
+ 	ioamhram_[p + 0x100] = data;
++
++#ifdef HAVE_NETWORK
++	// And again with what the write left behind. The reading taken on the way
++	// in is of the register the guest is about to replace, so a link that
++	// publishes what this machine is offering would always be one write behind
++	// -- offering the byte before the one the game just loaded, which is the
++	// kind of fault a protocol survives for exactly one exchange.
++	if (serial_io_ != 0 && (p == 0x01 || p == 0x02))
++		serial_io_->tick(cc, isDoubleSpeed(), ioamhram_[0x101], ioamhram_[0x102]);
++#endif
+ }
+ 
+ void Memory::nontrivial_write(unsigned const p, unsigned const data, unsigned long const cc) {
+diff --git a/libgambatte/src/serial_io.h b/libgambatte/src/serial_io.h
+index ad94255..dca4ca4 100644
+--- a/libgambatte/src/serial_io.h
++++ b/libgambatte/src/serial_io.h
+@@ -28,6 +28,25 @@ class SerialIO
+ 
+ 		virtual bool check(unsigned char out, unsigned char& in, bool& fastCgb) = 0;
+ 		virtual unsigned char send(unsigned char data, bool fastCgb) = 0;
++
++		/** Where this machine's clock stands, and what its serial registers
++		  * hold. Called at every event boundary, and again after either register
++		  * is written, so an implementation that has to place a transfer on a
++		  * timeline it shares with another machine can, without having to guess
++		  * when the write happened.
++		  *
++		  * Not pure, and a no-op by default: a serial link over a socket has
++		  * nobody to agree a clock with and wants none of this.
++		  *
++		  * @param cc cycle counter, in CPU cycles since the last rebase
++		  * @param doubleSpeed whether a CPU cycle is currently a half-length one
++		  * @param sb SB, 0xFF01, the serial transfer register
++		  * @param sc SC, 0xFF02, the serial control register
++		  */
++		virtual void tick(unsigned long cc, bool doubleSpeed,
++		                  unsigned char sb, unsigned char sc) {
++			(void)cc; (void)doubleSpeed; (void)sb; (void)sc;
++		}
+ };
+ 
+ }
+-- 
+2.53.0
+

@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 15:32:23 -0800
+Subject: [PATCH] libretro: shorten the infrared port's latency while it is in
+ use
+
+An edge of the LED reaches the other machine a fixed time after it was
+sent, and that time is also how far a port in use runs ahead of its
+peers. It was 1024 ticks, 122 microseconds. Two machines run by one
+frontend are in step, frame for frame, so a delay moves every flash
+against the receiving game's own work by the same amount each time,
+and two games show what that does.
+
+Pokemon Pinball's high score exchange opens with 112-microsecond
+flashes (944 ticks), and the receiver has to catch the first before it
+ends. With both machines on the same screen each takes an interrupt of
+about 107 microseconds as the sender's first flash ends, so the flash
+arrived inside the receiver's interrupt and every attempt ended with no
+answer. At 768 ticks and below the exchange completes.
+
+Super Mario Bros. Deluxe, at double speed, sends 56-microsecond flashes
+(472 ticks) and looks for one every 476 ticks. In step it looks 216
+ticks into the first flash, so its ranking trade completes with any
+latency below that. Above it the trade depends on where the next look
+falls: it completes at 512 and 1024 and fails at 256 and 768.
+
+The latency is now 128 ticks, 15 microseconds, where both games do what
+they would do with light that takes no time. The cost is a rendezvous
+every 128 ticks instead of every 1024 while the port is in use, eight
+times as many; a port nobody is using keeps its 16384-tick horizon. A
+burst from a port that was not listening still goes out up to that late,
+so a protocol that flashes first from a cold port can fail; both ends of
+a symmetric protocol listen before either flashes.
+
+Co-authored-by: Ryan McClelland <rymcclel@gmail.com>
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/libretro/link_infrared.cpp | 36 +++++++++++++++++---------
+ libgambatte/libretro/link_infrared.h   |  4 +--
+ 2 files changed, 26 insertions(+), 14 deletions(-)
+
+diff --git a/libgambatte/libretro/link_infrared.cpp b/libgambatte/libretro/link_infrared.cpp
+index a5993db..b28b6c8 100644
+--- a/libgambatte/libretro/link_infrared.cpp
++++ b/libgambatte/libretro/link_infrared.cpp
+@@ -4,24 +4,36 @@
+ 
+ #include "gambatte_log.h"
+ 
+-/* How late a flash arrives, and how often two units in use rendezvous: 122
+- * microseconds, which is 512 cycles of an undoubled CPU.
++/* How late a flash arrives, and how often two units in use rendezvous: 15
++ * microseconds, which is 64 cycles of an undoubled CPU.
+  *
+  * Light takes no time and this is not light, so it is as small as it can be
+- * afforded. Every edge is late by the same amount, which no receiver can see;
+- * what a game CAN see is its partner's answers arriving twice this late, once
+- * for each direction. The protocols leave room for that because the hardware
+- * needed it -- Pokemon waits two milliseconds before it answers and eight
+- * before it gives up -- and a game polling the port from a timer interrupt
+- * cannot resolve much under thirty microseconds to begin with.
++ * afforded. Every edge is late by the same amount, which no receiver can see
++ * in the length of a flash; what a game CAN see is its partner's answers
++ * arriving twice this late, once for each direction. The protocols leave room
++ * for that because the hardware needed it -- Pokemon waits two milliseconds
++ * before it answers and eight before it gives up.
++ *
++ * What it must not be is as long as a flash, or as long as a receiver takes to
++ * look again. Two machines run by one frontend are in step, frame for frame:
++ * each takes its interrupts and turns its polling loop at the moment the other
++ * does, so a delay moves every flash against that work by the same amount,
++ * every time. Pokemon Pinball opens with a 112-microsecond flash, and a flash
++ * 122 microseconds late falls inside the interrupt the receiver takes as the
++ * sender's flash ends. Super Mario Bros. Deluxe, at double speed, sends
++ * 56-microsecond flashes and looks for one every 57; in step it stops catching
++ * the first once it is 26 microseconds late.
+  *
+  * Smaller is a rendezvous between two machines that much more often. */
+-#define IR_LATENCY ((uint64_t)1024)
++#define IR_LATENCY ((uint64_t)128)
+ 
+ /* The horizon of a port nobody is using, about two milliseconds. A promise this
+- * long is still standing when the port wakes, and is what the first flash after
+- * that has to wait out -- once, at the head of a conversation, where every
+- * protocol is waiting for a button to be pressed anyway. */
++ * long is still standing when the port wakes, and the first burst after that
++ * goes out as late as the promise reaches, up to this many ticks, every edge
++ * alike. That is far more than two machines in step allow (above), so a
++ * protocol that flashes first from a port that has not been listening can fail
++ * here. Both ends of a symmetric protocol listen before either flashes, which
++ * keeps their ports in use. */
+ #define IR_IDLE_HORIZON ((uint64_t)16384)
+ 
+ /* How long after its last flash a port still counts as in use: an eighth of a
+diff --git a/libgambatte/libretro/link_infrared.h b/libgambatte/libretro/link_infrared.h
+index d6f8c93..612054c 100644
+--- a/libgambatte/libretro/link_infrared.h
++++ b/libgambatte/libretro/link_infrared.h
+@@ -33,8 +33,8 @@
+  * thing this must not do is move two edges by different amounts.
+  *
+  * Which is why every edge is stamped the same distance ahead. The delay is the
+- * promise the bus needs anyway, and a flash arriving a tenth of a millisecond
+- * late is still exactly as long as it was sent.
++ * promise the bus needs anyway, and a flash arriving fifteen microseconds late
++ * is still exactly as long as it was sent.
+  *
+  * HOW MANY. The receiver reads lit while the LED of any unit on the bus is,
+  * however many the frontend joins.
+-- 
+2.53.0
+

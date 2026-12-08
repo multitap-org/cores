@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 20:05:07 -0800
+Subject: [PATCH] libretro: load a state saved before the blit fields
+
+retro_unserialize took only a state of exactly the size this build
+saves, so every state saved before the blit event and the blank-LCD
+flag were added, 27 bytes shorter, was refused. The labelled parser is
+made for such states: it skips a field it does not know, leaves one
+the state lacks as the load starts it, and refuses a state cut inside
+a field. A shorter state is now handed to it whole.
+
+The parser now also refuses a state that ends before the last field in
+its list. Every Gambatte state holds that field, so a state cut between
+two fields, or one with only the header, is not taken for an older one.
+
+GB::loadState now starts from the zeroed state, as GB::saveState does,
+so a field an older state lacks is 0 rather than a stack byte.
+
+The byte a network build's serial port shifts in starts as 0xFF, as
+on a new machine, so a transfer in flight in a state from a build
+without the network link reads an open line rather than 0 bits.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/libretro/libretro.cpp | 12 ++++++++++--
+ libgambatte/src/gambatte.cpp      | 19 +++++++++++--------
+ libgambatte/src/statesaver.cpp    |  9 +++++++--
+ 3 files changed, 28 insertions(+), 12 deletions(-)
+
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 6aaa376..367d03a 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -1980,15 +1980,23 @@ bool retro_serialize(void *data, size_t size)
+ 
+ bool retro_unserialize(const void *data, size_t size)
+ {
+-   if (size != retro_serialize_size())
++   size_t gb_size = retro_serialize_size();
++   if (size > gb_size)
+       return false;
+ 
++   /* A Gambatte that saved fewer fields wrote a shorter state. The parser
++    * skips what it does not know and leaves a field the state lacks as
++    * GB::loadState starts it. It refuses a state cut inside a field or
++    * ending before the last field, which every Gambatte state holds. */
++   if (size < gb_size)
++      gb_size = size;
++
+    /* gb.loadState now bounds-checks against the buffer size
+     * and returns false on malformed input. Treat a parser
+     * failure as an unserialize failure so the frontend can
+     * surface it instead of leaving the core in a half-loaded
+     * state. */
+-   if (!gb.loadState(data, size))
++   if (!gb.loadState(data, gb_size))
+       return false;
+ 
+    /* A state's calendar clock applies only while the frontend gives one. */
+diff --git a/libgambatte/src/gambatte.cpp b/libgambatte/src/gambatte.cpp
+index fc16af7..734e73b 100644
+--- a/libgambatte/src/gambatte.cpp
++++ b/libgambatte/src/gambatte.cpp
+@@ -192,15 +192,22 @@ static void unpackCalendar(SaveState &state, bool const huc3) {
+    }
+ }
+ 
++/* Static storage is zero-initialised, so a state copied from this one saves 0
++ * in every field nothing writes, such as the registers of another mapper, and
++ * loads 0 in every field an older state does not carry. */
++static SaveState zeroedState;
++
+ bool GB::loadState(const void *data, size_t size) {
+-   SaveState state;
++   SaveState state(zeroedState);
+    p_->cpu.setStatePtrs(state);
+ 
+-   /* SaveState is a plain local with no default initialiser, so a field the
+-    * incoming state does not carry would otherwise be read off the stack.
+-    * disabled_time is the "this state predates the field" sentinel. */
++   /* A field the incoming state does not carry keeps the value it starts
++    * with. disabled_time is the "this state predates the field" sentinel. */
+    state.mem.blitTime = disabled_time;
+    state.mem.blanklcd = false;
++#ifdef HAVE_NETWORK
++   state.mem.serialize_value = 0xFF;
++#endif
+ 
+    if (StateSaver::loadState(state, data, size)) {
+       unpackCalendar(state, p_->cpu.mem_.isHuC3());
+@@ -211,10 +218,6 @@ bool GB::loadState(const void *data, size_t size) {
+    return false;
+ }
+ 
+-/* Static storage is zero-initialised, so a state copied from this one saves 0
+- * in every field nothing writes, such as the registers of another mapper. */
+-static SaveState zeroedState;
+-
+ void GB::saveState(void *data) {
+    SaveState state(zeroedState);
+    p_->cpu.setStatePtrs(state);
+diff --git a/libgambatte/src/statesaver.cpp b/libgambatte/src/statesaver.cpp
+index 94dd773..30d6b2a 100644
+--- a/libgambatte/src/statesaver.cpp
++++ b/libgambatte/src/statesaver.cpp
+@@ -555,6 +555,7 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
+    const Saver labelbufSaver = { labelbuf, 0, 0, list.maxLabelsize() };
+ 
+    SaverList::const_iterator done = list.begin();
++   bool reachedLast = false;
+ 
+    while (file.good() && done != list.end()) {
+       file.getline(labelbuf, list.maxLabelsize(), NUL);
+@@ -572,6 +573,9 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
+          ++done;
+ 
+       (*it->load)(file, state);
++
++      if (it + 1 == list.end())
++         reachedLast = true;
+    }
+ 
+    state.cpu.cycleCounter &= 0x7FFFFFFF;
+@@ -579,8 +583,9 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
+ 
+    /* If the parser tripped its failure latch the data was
+     * malformed; reject the load so the caller doesn't end up
+-    * with a half-applied state. */
+-   return !file.fail();
++    * with a half-applied state. Every Gambatte state holds the
++    * list's last field, so one that ends before it was cut short. */
++   return !file.fail() && reachedLast;
+ }
+ 
+ size_t StateSaver::stateSize(const SaveState &state) {
+-- 
+2.53.0
+

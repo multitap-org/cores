@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 17:03:47 -0800
+Subject: [PATCH] libretro: time the link cable by the machine's clock alone
+
+The driver applied a received message, ended a transfer and started a
+clocked one at whichever report from the machine came next, and the
+machine reports at every one of its own events as well as at the serial
+registers' reads and writes. Where those events fall is not part of a
+machine's state: a load schedules some of them afresh. So the same
+machine could start a transfer, or say its register was free again, at
+another tick after a load than without one.
+
+What time brings is now acted on as a chunk starts and nowhere else, and
+a chunk ends at the tick of the next message waiting or at the end of
+the machine's transfer, so each is acted on at its tick or right after
+the instruction in progress. The machine's reports only move the clock
+and publish the registers. A clocked transfer starts at a chunk's first
+check, a clock nobody answered is dropped there, and the state that
+follows the start of a transfer is sent with it.
+
+The drivers no longer test their handle where being in a chunk or having
+a peer says the same.
+
+Co-authored-by: Ryan McClelland <rymcclel@gmail.com>
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/libretro/link_infrared.cpp |  4 +-
+ libgambatte/libretro/link_port_base.h  |  1 +
+ libgambatte/libretro/link_ports.cpp    | 18 ++++++--
+ libgambatte/libretro/link_ports.h      |  6 +++
+ libgambatte/libretro/link_serial.cpp   | 63 ++++++++++++++++++--------
+ libgambatte/libretro/link_serial.h     |  9 ++++
+ 6 files changed, 77 insertions(+), 24 deletions(-)
+
+diff --git a/libgambatte/libretro/link_infrared.cpp b/libgambatte/libretro/link_infrared.cpp
+index fb93d07..e87be80 100644
+--- a/libgambatte/libretro/link_infrared.cpp
++++ b/libgambatte/libretro/link_infrared.cpp
+@@ -136,7 +136,7 @@ void LinkInfrared::wire(bool on)
+  * machine's clock. */
+ void LinkInfrared::tell()
+ {
+-	if (!handle() || !inChunk() || peers() < 2 || told_ == led_)
++	if (!inChunk() || peers() < 2 || told_ == led_)
+ 		return;
+ 
+ 	told_ = led_;
+@@ -177,7 +177,7 @@ void LinkInfrared::restored(unsigned char rp)
+ 
+ bool LinkInfrared::lit(unsigned long cc, bool doubleSpeed)
+ {
+-	if (!handle() || peers() < 2)
++	if (peers() < 2)
+ 		return false;
+ 
+ 	note(cc, doubleSpeed);
+diff --git a/libgambatte/libretro/link_port_base.h b/libgambatte/libretro/link_port_base.h
+index 030ba29..cba1415 100644
+--- a/libgambatte/libretro/link_port_base.h
++++ b/libgambatte/libretro/link_port_base.h
+@@ -29,6 +29,7 @@ class LinkPortBase : public LinkPort
+ 		virtual void answered(uint64_t tick, uint64_t grant, uint32_t wakeFlags);
+ 		virtual void running(uint64_t tick);
+ 		virtual void stopped();
++		virtual uint64_t dueAt() const { return RETRO_LINK_UNBOUNDED; }
+ 
+ 	protected:
+ 		/* `name` starts the port's log lines; `company` is what the ones
+diff --git a/libgambatte/libretro/link_ports.cpp b/libgambatte/libretro/link_ports.cpp
+index 7f067d5..75a0e99 100644
+--- a/libgambatte/libretro/link_ports.cpp
++++ b/libgambatte/libretro/link_ports.cpp
+@@ -141,12 +141,22 @@ unsigned LinkPorts::budget(unsigned wanted)
+ 		if (limit >= now + SAMPLE_TICKS)
+ 		{
+ 			uint64_t fit = (limit - now) / SAMPLE_TICKS;
+-			unsigned samples = fit < wanted ? (unsigned)fit : wanted;
+ 
++			/* A port with something due before the grant has the machine
++			 * stop at the first sample at or past that tick. */
+ 			for (i = 0; i < count_; i++)
+-				if (ports_[i]->handle())
+-					ports_[i]->running(now);
+-			return samples;
++			{
++				uint64_t due;
++
++				if (!ports_[i]->handle())
++					continue;
++				ports_[i]->running(now);
++				due = ports_[i]->dueAt();
++				if (due != RETRO_LINK_UNBOUNDED && due > now
++						&& (due - now + SAMPLE_TICKS - 1) / SAMPLE_TICKS < fit)
++					fit = (due - now + SAMPLE_TICKS - 1) / SAMPLE_TICKS;
++			}
++			return fit < wanted ? (unsigned)fit : wanted;
+ 		}
+ 		if (now >= end && limit == end)
+ 			return 0;
+diff --git a/libgambatte/libretro/link_ports.h b/libgambatte/libretro/link_ports.h
+index ed07ad6..4565c67 100644
+--- a/libgambatte/libretro/link_ports.h
++++ b/libgambatte/libretro/link_ports.h
+@@ -32,6 +32,12 @@ class LinkPort
+ 		 * emulation and must not move the link. */
+ 		virtual void running(uint64_t tick) = 0;
+ 		virtual void stopped() = 0;
++
++		/* The tick at which the port next has something to do that no
++		 * report from the machine brings on, such as a received message to
++		 * apply; RETRO_LINK_UNBOUNDED when nothing waits. The machine stops
++		 * there, and running() of the next chunk does it. */
++		virtual uint64_t dueAt() const = 0;
+ };
+ 
+ /* The machine's clock on the link while a port is attached: every retro_run
+diff --git a/libgambatte/libretro/link_serial.cpp b/libgambatte/libretro/link_serial.cpp
+index 2ff7457..36bc495 100644
+--- a/libgambatte/libretro/link_serial.cpp
++++ b/libgambatte/libretro/link_serial.cpp
+@@ -52,6 +52,8 @@ LinkSerial::LinkSerial()
+ 	: LinkPortBase(LINK_SERIAL_PROTOCOL, LINK_SERIAL_CLOCK_RATE,
+ 	               "Link cable", "machine(s) on the wire")
+ 	, doubleSpeed_(false)
++	, atStart_(false)
++	, checkable_(false)
+ 	, horizon_(LINK_GRAIN_NORMAL)
+ 	, grain_(LINK_GRAIN_NORMAL)
+ 	, fastSeen_(false)
+@@ -233,14 +235,6 @@ void LinkSerial::applyDue()
+ 		memmove(&pending_[0], &pending_[1], sizeof(Pending) * (pendingCount_ - 1));
+ 		--pendingCount_;
+ 	}
+-
+-	/* A clock nobody answered. The guest was not armed when the peer drove the
+-	 * line, so this machine took no part in that transfer and must not take part
+-	 * in it later either: leaving it standing would hand the byte to whatever
+-	 * the game arms NEXT, one transfer out of step, and a link protocol that
+-	 * slips a byte never recovers. */
+-	if (clockReady_ && now() > clockAt_ + transferTicks(clockFast_))
+-		clockReady_ = false;
+ }
+ 
+ void LinkSerial::received(uint64_t tick, unsigned from, const unsigned char *data, size_t len)
+@@ -318,15 +312,38 @@ void LinkSerial::due()
+ 	settle();
+ }
+ 
++/* The machine stops at a waiting message's tick and at the end of its own
++ * transfer, so that each is acted on as the chunk after it starts. */
++uint64_t LinkSerial::dueAt() const
++{
++	uint64_t at = RETRO_LINK_UNBOUNDED;
++
++	if (pendingCount_ > 0)
++		at = pending_[0].tick;
++	if (busy_ && busyUntil_ < at)
++		at = busyUntil_;
++	return at;
++}
++
++void LinkSerial::running(uint64_t tick)
++{
++	LinkPortBase::running(tick);
++	atStart_ = true;
++	checkable_ = false;
++}
++
+ void LinkSerial::tick(unsigned long cc, bool doubleSpeed, unsigned char sb, unsigned char sc)
+ {
+-	if (!handle() || !inChunk())
++	if (!inChunk())
+ 		return;
+ 
++	/* What time brings, a message coming due or a transfer ending, is
++	 * acted on as a chunk starts (due()) and not here: only the registers
++	 * are the machine's to report. */
++	checkable_ = atStart_;
++	atStart_ = false;
+ 	doubleSpeed_ = doubleSpeed;
+ 	note(cc, doubleSpeed);
+-	settle();
+-	applyDue();
+ 	publish(sb, sc);
+ }
+ 
+@@ -339,30 +356,39 @@ bool LinkSerial::check(unsigned char out, unsigned char &in, bool &fastCgb)
+ 	 * clock arrives -- there is nothing to ask for and nobody to ask. */
+ 	(void)out;
+ 
+-	if (!handle() || !inChunk() || peers() < 2)
++	if (!checkable_)
+ 		return false;
++	checkable_ = false;
+ 
+-	/* The queue was drained when the last advance returned, and nothing
+-	 * receivable can have arrived since. */
+-	applyDue();
+-
+-	if (!clockReady_ || now() < clockAt_)
++	if (peers() < 2 || !clockReady_ || now() < clockAt_)
+ 		return false;
+ 
+ 	clockReady_ = false;
++
++	/* A clock nobody answered. The guest was not armed when the peer drove the
++	 * line, so this machine took no part in that transfer and must not take part
++	 * in it later either: leaving it standing would hand the byte to whatever
++	 * the game arms NEXT, one transfer out of step, and a link protocol that
++	 * slips a byte never recovers. */
++	if (now() > clockAt_ + transferTicks(clockFast_))
++		return false;
++
+ 	in = clockSb_;
+ 	fastCgb = clockFast_;
+ 	fastSeen_ = clockFast_;
+ 
++	/* The register is being shifted through from here on: said at once,
++	 * not when the machine next happens to report. */
+ 	busy_ = true;
+ 	busyUntil_ = now() + transferTicks(clockFast_);
+ 	published_ = false;
++	publish(0xFF, 0);
+ 	return true;
+ }
+ 
+ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ {
+-	if (!handle() || peers() < 2)
++	if (!inChunk() || peers() < 2)
+ 		return 0xFF;
+ 
+ 	applyDue();
+@@ -380,6 +406,7 @@ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ 	busy_ = true;
+ 	busyUntil_ = now() + transferTicks(fastCgb);
+ 	published_ = false;
++	publish(0xFF, 0);
+ 
+ 	/* What the other end had in its register. An unarmed peer reads back as the
+ 	 * 0xFF of an open line, which is what a Game Boy clocking a cable with
+diff --git a/libgambatte/libretro/link_serial.h b/libgambatte/libretro/link_serial.h
+index 5c22278..5d4be62 100644
+--- a/libgambatte/libretro/link_serial.h
++++ b/libgambatte/libretro/link_serial.h
+@@ -65,6 +65,8 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 
+ 		/* LinkPort. */
+ 		virtual void ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request);
++		virtual uint64_t dueAt() const;
++		virtual void running(uint64_t tick);
+ 
+ 		/* SerialIO. */
+ 		virtual bool check(unsigned char out, unsigned char &in, bool &fastCgb);
+@@ -111,6 +113,13 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 		 * cycle counter. */
+ 		bool doubleSpeed_;
+ 
++		/* The machine's first report in a chunk, and the check that comes
++		 * with it. A clocked transfer starts there and nowhere else: the
++		 * machine also reports and checks wherever its own events fall, and
++		 * a loaded state does not put those where they were. */
++		bool atStart_;
++		bool checkable_;
++
+ 		/* How far ahead of itself this machine promises not to originate
+ 		 * anything, and how far it asks to run between rendezvous.
+ 		 *
+-- 
+2.53.0
+

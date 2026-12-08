@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 19:29:51 -0800
+Subject: [PATCH] libretro: load a linked state with no port attached
+
+A state saved while a link port was attached ends with the link's
+block. A core with no port attached, under a frontend without the link
+interface or with the mode set to Not Connected, handed the block to
+the parser with the machine's state, which loaded only because the
+parser stops after the last field it knows.
+
+Such a state now loads the machine alone and leaves the block: the
+core goes on unlinked, as from a state saved unlinked. The block is
+known by its magic, of any version; anything else after the machine
+still goes to the parser.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/libretro/libretro.cpp | 28 ++++++++++++++++++++++------
+ 1 file changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 52988b3..dfde72f 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -2155,15 +2155,26 @@ static void link_state_save(unsigned char *out)
+    link_state_save_picture(out, video_buf_draw);
+ }
+ 
++/* Whether the 'len' bytes at 'in' are a block, of any version. */
++static bool link_state_block(const unsigned char *in, size_t len)
++{
++   LinkStateIn head(in);
++
++   if (len < LINK_STATE_HEADER_SIZE
++         || head.u8() != 'G' || head.u8() != 'B'
++         || head.u8() != 'L' || head.u8() != 'K')
++      return false;
++   head.u32();
++   return head.u32() == len;
++}
++
+ /* Whether a block this version wrote starts at 'in'. */
+ static bool link_state_valid(const unsigned char *in)
+ {
+-   LinkStateIn head(in);
++   LinkStateIn head(in + 4);
+ 
+-   return head.u8() == 'G' && head.u8() == 'B'
+-       && head.u8() == 'L' && head.u8() == 'K'
+-       && head.u32() == LINK_STATE_VERSION
+-       && head.u32() == link_state_size();
++   return link_state_block(in, link_state_size())
++       && head.u32() == LINK_STATE_VERSION;
+ }
+ 
+ static void link_state_load(const unsigned char *in)
+@@ -2224,7 +2235,9 @@ bool retro_unserialize(const void *data, size_t size)
+    const unsigned char *link_state = NULL;
+ 
+    /* While a port is attached a state is the machine's with the link's
+-    * block after it, or the machine's alone, taken with no port attached. */
++    * block after it, or the machine's alone, taken with no port attached.
++    * With none attached, a state saved while one was loads the machine
++    * alone and leaves the block. */
+    if (link_ports.attached())
+    {
+       gb_size -= link_state_size();
+@@ -2236,6 +2249,9 @@ bool retro_unserialize(const void *data, size_t size)
+          size = gb_size;
+       }
+    }
++   else if (size > gb_size
++         && link_state_block((const unsigned char*)data + gb_size, size - gb_size))
++      size = gb_size;
+ #endif
+ 
+    /* gb.loadState now bounds-checks against the buffer size
+-- 
+2.53.0
+

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Mon, 23 Nov 2026 04:56:53 -0800
+Subject: [PATCH] libretro: accept a longer state from a network build
+
+A build with HAVE_NETWORK saves two more fields for the serial link,
+netsv and netsfc, 21 bytes in all. retro_unserialize refused a state
+longer than the one this build saves, so a build without the link (such
+as the consoles, emscripten and the MSVC builds) refused every state a
+network build saved, linked or not.
+
+The labelled parser skips a field it does not know, so such a state
+loads as it is. retro_unserialize now hands the parser a state of any
+size; the parser refuses one cut short and one whose WRAM or SRAM is not
+this machine's size.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/libretro/libretro.cpp | 18 ++++++------------
+ 1 file changed, 6 insertions(+), 12 deletions(-)
+
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 367d03a..0990079 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -1980,23 +1980,17 @@ bool retro_serialize(void *data, size_t size)
+ 
+ bool retro_unserialize(const void *data, size_t size)
+ {
+-   size_t gb_size = retro_serialize_size();
+-   if (size > gb_size)
+-      return false;
+-
+-   /* A Gambatte that saved fewer fields wrote a shorter state. The parser
+-    * skips what it does not know and leaves a field the state lacks as
+-    * GB::loadState starts it. It refuses a state cut inside a field or
+-    * ending before the last field, which every Gambatte state holds. */
+-   if (size < gb_size)
+-      gb_size = size;
+-
+    /* gb.loadState now bounds-checks against the buffer size
+     * and returns false on malformed input. Treat a parser
+     * failure as an unserialize failure so the frontend can
+     * surface it instead of leaving the core in a half-loaded
+     * state. */
+-   if (!gb.loadState(data, gb_size))
++
++   /* Any size goes to the parser. It skips a field it does not know (a
++    * HAVE_NETWORK build saves two more), leaves one an older state lacks
++    * as GB::loadState starts it, and refuses a state cut short or whose
++    * WRAM or SRAM is not this machine's size. */
++   if (!gb.loadState(data, size))
+       return false;
+ 
+    /* A state's calendar clock applies only while the frontend gives one. */
+-- 
+2.53.0
+

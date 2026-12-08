@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan McClelland <rymcclel@gmail.com>
+Date: Sun, 23 Aug 2026 16:24:39 -0700
+Subject: [PATCH] fix(state): save the blit event and the blank-LCD flag
+
+The blit event time and blanklcd_ ARE the frame boundary: the event is what
+makes retro_run return a frame, and the flag decides whether the next one
+paints or is skipped. Neither was serialised. loadState rebuilt them from
+lcd_.nextMode1IrqTime() and false, which is right often enough that one
+mid-run reload survives it.
+
+With the LCD off it is wrong. The blit schedule is then a fabricated pace
+nothing else in the state knows, and blanklcd_ says which half of it the
+machine is in -- so a restored machine runs an extra emulated frame per
+frontend frame from then on. The emulated cycles stay identical; the frame
+INDEX slips by one, the same shape as the frame-dupe bug and a different
+cause.
+
+Measured on Pokemon Yellow with a rewind sweep -- save at f, run 4, reload,
+run 4, compare -- over 275 anchors: 3 slipped, at 520, 873 and 1129. Each
+lands in a screen transition, which is where the LCD goes off. With both
+values saved, 275 anchors clean, and 234 more at depth 6.
+
+That was the last thing keeping gambatte out of rollback netplay, which
+rewinds through exactly this every few frames: its CRC stream is now
+identical to a lockstep run of the same timeline.
+
+A state written before these fields carries neither, so blitTime arrives as
+the disabled_time sentinel and the old reconstruction is used. SaveState is a
+plain local with no default initialiser, so the sentinel is set explicitly
+before the parse rather than assumed -- the same trap that had every non-MBC1
+cart serialising a stack byte.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/gambatte-memory.cpp | 23 +++++++++++++++++++----
+ libgambatte/src/gambatte.cpp        |  6 ++++++
+ libgambatte/src/savestate.h         | 10 ++++++++++
+ libgambatte/src/statesaver.cpp      |  2 ++
+ 4 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/libgambatte/src/gambatte-memory.cpp b/libgambatte/src/gambatte-memory.cpp
+index c8790fc..69d002c 100644
+--- a/libgambatte/src/gambatte-memory.cpp
++++ b/libgambatte/src/gambatte-memory.cpp
+@@ -67,6 +67,8 @@ unsigned long Memory::saveState(SaveState &state, unsigned long cc) {
+ 	state.mem.divLastUpdate = divLastUpdate_;
+ 	state.mem.nextSerialtime = intreq_.eventTime(intevent_serial);
+ 	state.mem.unhaltTime = intreq_.eventTime(intevent_unhalt);
++	state.mem.blitTime = intreq_.eventTime(intevent_blit);
++	state.mem.blanklcd = blanklcd_;
+ 	state.mem.lastOamDmaUpdate = lastOamDmaUpdate_;
+ 	state.mem.dmaSource = dmaSource_;
+ 	state.mem.dmaDestination = dmaDestination_;
+@@ -131,10 +133,23 @@ void Memory::loadState(SaveState const &state) {
+ 			lastOamDmaUpdate_ + (oamEventPos - oamDmaPos_) * 4);
+ 	}
+ 
+-	intreq_.setEventTime<intevent_blit>((ioamhram_[0x140] & lcdc_en)
+-	                                 ? lcd_.nextMode1IrqTime()
+-	                                 : state.cpu.cycleCounter);
+-	blanklcd_ = false;
++	/* The blit event is the frame boundary the frontend sees, and it was
++	 * rebuilt here rather than restored. With the LCD on that guess is the
++	 * next mode-1 IRQ and usually right; with it off the machine paces blank
++	 * frames off a schedule nothing else knows, and blanklcd_ says whether the
++	 * next event paints one or skips it. Losing them resumed the machine a
++	 * whole frame out of step -- invisible to one mid-run reload, fatal to
++	 * rollback, which reloads every few frames. States written before these
++	 * were saved arrive with the sentinel, and keep the old reconstruction. */
++	if (state.mem.blitTime != disabled_time) {
++		intreq_.setEventTime<intevent_blit>(state.mem.blitTime);
++		blanklcd_ = state.mem.blanklcd;
++	} else {
++		intreq_.setEventTime<intevent_blit>((ioamhram_[0x140] & lcdc_en)
++		                                 ? lcd_.nextMode1IrqTime()
++		                                 : state.cpu.cycleCounter);
++		blanklcd_ = false;
++	}
+ 
+ 	if (!isCgb())
+ 		std::memset(cart_.vramdata() + 0x2000, 0, 0x2000);
+diff --git a/libgambatte/src/gambatte.cpp b/libgambatte/src/gambatte.cpp
+index f6bee1d..d4b3216 100644
+--- a/libgambatte/src/gambatte.cpp
++++ b/libgambatte/src/gambatte.cpp
+@@ -191,6 +191,12 @@ bool GB::loadState(const void *data, size_t size) {
+    SaveState state;
+    p_->cpu.setStatePtrs(state);
+ 
++   /* SaveState is a plain local with no default initialiser, so a field the
++    * incoming state does not carry would otherwise be read off the stack.
++    * disabled_time is the "this state predates the field" sentinel. */
++   state.mem.blitTime = disabled_time;
++   state.mem.blanklcd = false;
++
+    if (StateSaver::loadState(state, data, size)) {
+       unpackCalendar(state, p_->cpu.mem_.isHuC3());
+       p_->cpu.loadState(state);
+diff --git a/libgambatte/src/savestate.h b/libgambatte/src/savestate.h
+index 0502d1d..b0866fb 100644
+--- a/libgambatte/src/savestate.h
++++ b/libgambatte/src/savestate.h
+@@ -70,6 +70,15 @@ struct SaveState {
+ 		unsigned long lastOamDmaUpdate;
+ 		unsigned long minIntTime;
+ 		unsigned long unhaltTime;
++		/* The blit event's time and the blank-LCD flag are the frame
++		 * boundary itself: the event decides when retro_run returns a
++		 * frame, and blanklcd_ decides whether the next one paints. Both
++		 * were left out of the state and rebuilt on load, which a machine
++		 * with its LCD off cannot survive -- it resumes a frame out of
++		 * step with the run the state came from. A state written before
++		 * these existed carries neither; blitTime then arrives as the
++		 * sentinel below and the old reconstruction is used. */
++		unsigned long blitTime;
+ 		unsigned short rombank;
+ 		unsigned short dmaSource;
+ 		unsigned short dmaDestination;
+@@ -95,6 +104,7 @@ struct SaveState {
+ 		bool enableRam;
+ 		bool rambankMode;
+ 		bool hdmaTransfer;
++		bool blanklcd;
+ 	} mem;
+ 
+ 	struct PPU {
+diff --git a/libgambatte/src/statesaver.cpp b/libgambatte/src/statesaver.cpp
+index 4614222..94dd773 100644
+--- a/libgambatte/src/statesaver.cpp
++++ b/libgambatte/src/statesaver.cpp
+@@ -370,6 +370,8 @@ SaverList::SaverList() {
+ 	{ static const char label[] = { l,o,d,m,a,u,p, NUL }; ADD(mem.lastOamDmaUpdate); }
+ 	{ static const char label[] = { m,i,n,i,n,t,t, NUL }; ADD(mem.minIntTime); }
+ 	{ static const char label[] = { u,n,h,a,l,t,t, NUL }; ADD(mem.unhaltTime); }
++	{ static const char label[] = { b,l,i,t,t,i,m, NUL }; ADD(mem.blitTime); }
++	{ static const char label[] = { b,l,n,k,l,c,d, NUL }; ADD(mem.blanklcd); }
+ 	{ static const char label[] = { r,o,m,b,a,n,k, NUL }; ADD(mem.rombank); }
+ 	{ static const char label[] = { d,m,a,s,r,c,   NUL }; ADD(mem.dmaSource); }
+ 	{ static const char label[] = { d,m,a,d,s,t,   NUL }; ADD(mem.dmaDestination); }
+-- 
+2.53.0
+

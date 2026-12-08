@@ -1,0 +1,1465 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 14:18:20 -0800
+Subject: [PATCH] libretro: carry the Game Boy link cable over the frontend's
+ link bus
+
+Game Link Mode gains Link Cable, listed first; Not Connected stays the
+default. The cable is port 0 of the link interface, protocol gb-sio at
+8388608 ticks a second, attached at load when the frontend gives the
+interface. Without it the machine stays unlinked. The driver is
+RetroXR's, moved onto libretro.h's link block. On a frontend without
+option categories, Game Link Mode stays shown while it is Link Cable,
+even with the Game Link settings hidden.
+
+While the port is attached, every retro_run covers the fixed span the
+link interface asks for: one Game Boy frame, 140448 ticks, whatever
+the LCD does. It opens with a frame-start advance at the previous
+frame's end, runs the machine in chunks no longer than the grants
+allow, and closes with a frame-end publish. Requests are capped at
+the port's promise and at the frame end, the highest promise is kept
+and no message is stamped before it. An instruction run past a grant
+or the frame end counts as stopping there, and what it ran over is
+carried into the next chunk or frame. The picture shown is the last
+frame that finished in the span, or the one before again when none
+did, so no frame is duped while linked.
+
+The cable driver keeps time only inside chunks of emulation: the
+serial hook also runs while a state is saved, and that must not move
+the link. serial_io.h now says when the hook is called, including the
+call at the top of every pass of CPU::process that the driver's
+start-of-run reading depends on.
+
+Co-authored-by: Ryan McClelland <rymcclel@gmail.com>
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ Makefile.common                              |   4 +-
+ libgambatte/libretro/libretro.cpp            | 194 ++++++-
+ libgambatte/libretro/libretro_core_options.h |   7 +-
+ libgambatte/libretro/link_ports.cpp          | 173 +++++++
+ libgambatte/libretro/link_ports.h            |  85 +++
+ libgambatte/libretro/link_serial.cpp         | 512 +++++++++++++++++++
+ libgambatte/libretro/link_serial.h           | 190 +++++++
+ libgambatte/src/serial_io.h                  |  18 +-
+ 8 files changed, 1171 insertions(+), 12 deletions(-)
+ create mode 100644 libgambatte/libretro/link_ports.cpp
+ create mode 100644 libgambatte/libretro/link_ports.h
+ create mode 100644 libgambatte/libretro/link_serial.cpp
+ create mode 100644 libgambatte/libretro/link_serial.h
+
+diff --git a/Makefile.common b/Makefile.common
+index 060acb9..59851f5 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -50,7 +50,9 @@ SOURCES_CXX := \
+ 
+ ifeq ($(HAVE_NETWORK),1)
+ 	SOURCES_CXX += \
+-		$(CORE_DIR)/../libretro/net_serial.cpp
++		$(CORE_DIR)/../libretro/net_serial.cpp \
++		$(CORE_DIR)/../libretro/link_ports.cpp \
++		$(CORE_DIR)/../libretro/link_serial.cpp
+ endif
+ 
+ ifneq ($(STATIC_LINKING), 1)
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 0990079..d0c5da4 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -10,6 +10,7 @@
+ #include "bootloader.h"
+ #ifdef HAVE_NETWORK
+ #include "net_serial.h"
++#include "link_serial.h"
+ #endif
+ 
+ #if defined(__DJGPP__) && defined(__STRICT_ANSI__)
+@@ -52,6 +53,11 @@ static retro_input_state_t input_state_cb;
+ static retro_audio_sample_batch_t audio_batch_cb;
+ static retro_environment_t environ_cb;
+ static gambatte::video_pixel_t* video_buf;
++#ifdef HAVE_NETWORK
++/* While linked the PPU draws into video_buf_draw, and a finished frame
++ * swaps it with video_buf, the picture shown. */
++static gambatte::video_pixel_t* video_buf_draw;
++#endif
+ static gambatte::GB gb;
+ 
+ static bool libretro_supports_option_categories = false;
+@@ -64,6 +70,7 @@ static bool libretro_ff_enabled_prev            = false;
+ 
+ #ifdef HAVE_NETWORK
+ static bool show_gb_link_settings = true;
++static bool show_gb_link_mode     = true;
+ #endif
+ 
+ /* Minimum (and default) turbo pulse train
+@@ -1404,20 +1411,36 @@ static bool update_option_visibility(void)
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+       bool show_gb_link_settings_prev = show_gb_link_settings;
++      bool show_gb_link_mode_prev     = show_gb_link_mode;
+ 
+       show_gb_link_settings = true;
+       if (strcmp(var.value, "disabled") == 0)
+          show_gb_link_settings = false;
+ 
++      /* A Link Cable in use is never hidden. */
++      var.key   = "gambatte_gb_link_mode";
++      var.value = NULL;
++      show_gb_link_mode = show_gb_link_settings
++            || (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
++               && strcmp(var.value, "Link Cable") == 0);
++
++      if (show_gb_link_mode != show_gb_link_mode_prev)
++      {
++         struct retro_core_option_display option_display;
++
++         option_display.visible = show_gb_link_mode;
++         option_display.key     = "gambatte_gb_link_mode";
++         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
++
++         updated = true;
++      }
++
+       if (show_gb_link_settings != show_gb_link_settings_prev)
+       {
+          struct retro_core_option_display option_display;
+ 
+          option_display.visible = show_gb_link_settings;
+ 
+-         option_display.key = "gambatte_gb_link_mode";
+-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+-
+          option_display.key = "gambatte_gb_link_network_port";
+          environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+ 
+@@ -1712,10 +1735,25 @@ class SNESInput : public gambatte::InputGetter
+ enum SerialMode {
+    SERIAL_NONE,
+    SERIAL_SERVER,
+-   SERIAL_CLIENT
++   SERIAL_CLIENT,
++   SERIAL_LINK_CABLE
+ };
+ static NetSerial gb_net_serial;
++
++/* The frontend-hosted link cable. The interface is fetched once in retro_init
++ * and stays valid for the life of the core, so holding one only means the
++ * frontend can host a cable -- never that anything is plugged into this
++ * machine. With nothing on the other end the bus grants without bound and the
++ * driver behaves exactly as an empty socket does. */
++static LinkSerial gb_link_serial;
+ static SerialMode gb_serialMode = SERIAL_NONE;
++
++static LinkPorts link_ports;
++
++static const struct retro_link_port_info link_port_list[] = {
++   { 0, LINK_SERIAL_PROTOCOL, "Link cable", LINK_SERIAL_CLOCK_RATE, 2, 0, 0 },
++   { 0, NULL, NULL, 0, 0, 0, 0 }
++};
+ static int gb_NetworkPort = 12345;
+ static std::string gb_NetworkClientAddr;
+ #endif
+@@ -1765,6 +1803,20 @@ void retro_init(void)
+    else
+       gambatte_log_set_cb(NULL);
+ 
++#ifdef HAVE_NETWORK
++   {
++      static struct retro_link_interface link;
++      const struct retro_link_interface *given;
++      memset(&link, 0, sizeof(link));
++      link.interface_version = RETRO_LINK_INTERFACE_VERSION;
++      link.ports             = link_port_list;
++      given = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link) ? &link : NULL;
++      gb_link_serial.setInterface(given, 0);
++      link_ports.setInterface(given);
++      link_ports.add(&gb_link_serial);
++   }
++#endif
++
+    // Using uint_least32_t in an audio interface expecting you to cast to short*? :( Weird stuff.
+    assert(sizeof(gambatte::uint_least32_t) == sizeof(uint32_t));
+    gb.setInputGetter(&gb_input);
+@@ -1774,8 +1826,14 @@ void retro_init(void)
+ 
+ #ifdef _3DS
+    video_buf = (gambatte::video_pixel_t*)linearMemAlign(VIDEO_BUFF_SIZE, 128);
++#ifdef HAVE_NETWORK
++   video_buf_draw = (gambatte::video_pixel_t*)linearMemAlign(VIDEO_BUFF_SIZE, 128);
++#endif
+ #else
+    video_buf = (gambatte::video_pixel_t*)malloc(VIDEO_BUFF_SIZE);
++#ifdef HAVE_NETWORK
++   video_buf_draw = (gambatte::video_pixel_t*)malloc(VIDEO_BUFF_SIZE);
++#endif
+ #endif
+    /* If allocation failed, retro_load_game will fail later when
+     * gb.runFor is asked to render into a NULL buffer; we don't
+@@ -1785,6 +1843,10 @@ void retro_init(void)
+     * whether the allocator returned dirty memory. */
+    if (video_buf)
+       memset(video_buf, 0, VIDEO_BUFF_SIZE);
++#ifdef HAVE_NETWORK
++   if (video_buf_draw)
++      memset(video_buf_draw, 0, VIDEO_BUFF_SIZE);
++#endif
+ 
+    check_system_specs();
+    
+@@ -1828,10 +1890,19 @@ void retro_deinit(void)
+ {
+ #ifdef _3DS
+    linearFree(video_buf);
++#ifdef HAVE_NETWORK
++   linearFree(video_buf_draw);
++#endif
+ #else
+    free(video_buf);
++#ifdef HAVE_NETWORK
++   free(video_buf_draw);
++#endif
+ #endif
+    video_buf = NULL;
++#ifdef HAVE_NETWORK
++   video_buf_draw = NULL;
++#endif
+    deinit_frame_blending();
+    audio_resampler_deinit();
+ 
+@@ -1857,6 +1928,10 @@ void retro_deinit(void)
+    deactivate_rumble();
+    memset(&rumble, 0, sizeof(struct retro_rumble_interface));
+    rumble_level = 0;
++
++#ifdef HAVE_NETWORK
++   gb_link_serial.stop();
++#endif
+ }
+ 
+ void retro_set_environment(retro_environment_t cb)
+@@ -1929,6 +2004,12 @@ void retro_reset()
+ #ifdef DUAL_MODE
+    gb2.reset();
+ #endif
++#ifdef HAVE_NETWORK
++   /* A reset puts the cycle counter back to zero. The cable stays plugged in
++    * and the machine stays where it was on the shared timeline; only the clock
++    * it is read from starts again. */
++   gb_link_serial.reset();
++#endif
+ 
+    /* A reset is not a state load, but the same per-session
+     * counters that need clearing on retro_unserialize need
+@@ -2508,8 +2589,16 @@ static void check_variables(bool startup)
+          gb_serialMode = SERIAL_SERVER;
+       else if (!strcmp(var.value, "Network Client"))
+          gb_serialMode = SERIAL_CLIENT;
++      else if (!strcmp(var.value, "Link Cable"))
++         gb_serialMode = SERIAL_LINK_CABLE;
+    }
+ 
++   /* On a frontend that cannot host a cable, Link Cable behaves as Not
++    * Connected, as the option says, rather than keeping the game from
++    * starting. */
++   if (gb_serialMode == SERIAL_LINK_CABLE && !gb_link_serial.available())
++      gb_serialMode = SERIAL_NONE;
++
+    var.key = "gambatte_gb_link_network_port";
+    var.value = NULL;
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+@@ -2557,14 +2646,28 @@ static void check_variables(bool startup)
+    switch(gb_serialMode)
+    {
+       case SERIAL_SERVER:
++         gb_link_serial.stop();
+          gb_net_serial.start(true, gb_NetworkPort, gb_NetworkClientAddr);
+          gb.setSerialIO(&gb_net_serial);
+          break;
+       case SERIAL_CLIENT:
++         gb_link_serial.stop();
+          gb_net_serial.start(false, gb_NetworkPort, gb_NetworkClientAddr);
+          gb.setSerialIO(&gb_net_serial);
+          break;
++      case SERIAL_LINK_CABLE:
++         /* Joining the bus is what tells it this machine's serial hardware is
++          * live. What the machine is cabled TO is the frontend's business and
++          * can change at any frame edge, which is why this is safe to do at
++          * load and never has to be repeated. */
++         gb_net_serial.stop();
++         if (gb_link_serial.start())
++            gb.setSerialIO(&gb_link_serial);
++         else
++            gb.setSerialIO(NULL);
++         break;
+       default:
++         gb_link_serial.stop();
+          gb_net_serial.stop();
+          gb.setSerialIO(NULL);
+          break;
+@@ -2735,6 +2838,14 @@ bool retro_load_game(const struct retro_game_info *info)
+    frame_pacing_reset();
+    invalidate_serialize_size();
+    reset_frame_blending_buffers();
++#ifdef HAVE_NETWORK
++   /* A linked game starts on a black screen at link tick 0. */
++   if (video_buf)
++      memset(video_buf, 0, VIDEO_BUFF_SIZE);
++   if (video_buf_draw)
++      memset(video_buf_draw, 0, VIDEO_BUFF_SIZE);
++   link_ports.restart();
++#endif
+ 
+    environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &can_dupe);
+    if (!can_dupe)
+@@ -2943,6 +3054,11 @@ bool retro_load_game_special(unsigned, const struct retro_game_info*, size_t) {
+ void retro_unload_game()
+ {
+    rom_loaded = false;
++#ifdef HAVE_NETWORK
++   /* Off the bus before the machine goes away. */
++   gb_link_serial.stop();
++   gb.setSerialIO(NULL);
++#endif
+    /* Clear per-game state so a subsequent retro_load_game with
+     * a different ROM doesn't see leftovers (palette autodetect
+     * keying off internal_game_name, frame-pacing ratio, cached
+@@ -2998,6 +3114,68 @@ size_t retro_get_memory_size(unsigned id)
+    return 0;
+ }
+ 
++#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
++/* While a port is attached every retro_run is one Game Boy frame of link
++ * time, whatever the PPU does: the frame-start advance, chunks no longer
++ * than the grants allow, the frame-end publish. It shows the last frame
++ * that finished in the span, or the one before again if none did. */
++static void run_linked_frame(void)
++{
++   union
++   {
++      gambatte::uint_least32_t u32[SOUND_BUFF_SIZE];
++      int16_t i16[2 * SOUND_BUFF_SIZE];
++   } static sound_buf;
++   bool finished = false;
++   unsigned samples;
++
++   calendar_frame();
++   link_ports.frameStart();
++
++   while ((samples = link_ports.budget(SOUND_SAMPLES_PER_RUN)) != 0)
++   {
++      if (gb.runFor(video_buf_draw, VIDEO_PITCH, sound_buf.u32, SOUND_BUFF_SIZE, samples) != -1)
++      {
++         gambatte::video_pixel_t *done = video_buf_draw;
++         video_buf_draw = video_buf;
++         video_buf      = done;
++         finished       = true;
++      }
++      link_ports.produced(samples);
++
++      if (use_cc_resampler)
++         CC_renderaudio((audio_frame_t*)sound_buf.u32, samples);
++      else
++      {
++         blipper_renderaudio(sound_buf.i16, samples);
++
++         unsigned read_avail = blipper_read_avail(resampler_l);
++         if (read_avail >= (BLIP_BUFFER_SIZE >> 1))
++            audio_out_buffer_read_blipper(read_avail);
++      }
++   }
++
++   link_ports.frameEnd();
++
++   /* A span in which no frame finished shows the blended picture again. */
++   if (finished && blend_frames)
++      blend_frames();
++
++   video_cb(video_buf, VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_PITCH * sizeof(gambatte::video_pixel_t));
++
++   if (!use_cc_resampler)
++      audio_out_buffer_read_blipper(blipper_read_avail(resampler_l));
++   audio_upload_samples();
++
++   if (rumble_active)
++      apply_rumble();
++
++   bool updated = false;
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
++      check_variables(false);
++}
++#endif
++
+ void retro_run()
+ {
+    /* libretro_samples_count and libretro_frames_count are
+@@ -3007,6 +3185,14 @@ void retro_run()
+    input_poll_cb();
+    update_input_state();
+ 
++#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
++   if (link_ports.attached())
++   {
++      run_linked_frame();
++      return;
++   }
++#endif
++
+    uint64_t expected_frames = libretro_samples_count / SOUND_SAMPLES_PER_FRAME;
+    if (libretro_frames_count < expected_frames) // Detect frame dupes.
+    {
+diff --git a/libgambatte/libretro/libretro_core_options.h b/libgambatte/libretro/libretro_core_options.h
+index 84213f7..9d1ed55 100644
+--- a/libgambatte/libretro/libretro_core_options.h
++++ b/libgambatte/libretro/libretro_core_options.h
+@@ -53,7 +53,7 @@ struct retro_core_option_v2_category option_cats_us[] = {
+    {
+       "gb_link",
+       "Game Link",
+-      "Change networked Game Link (multiplayer) settings."
++      "Change Game Link (multiplayer) settings."
+    },
+    { NULL, NULL, NULL },
+ };
+@@ -839,7 +839,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       "gambatte_show_gb_link_settings",
+       "Show Game Link Settings",
+       NULL,
+-      "Enable configuration of networked Game Link (multiplayer) options. NOTE: Quick Menu may need to be toggled for this setting to take effect.",
++      "Enable configuration of Game Link (multiplayer) options, Link Cable among them. NOTE: Quick Menu may need to be toggled for this setting to take effect.",
+       NULL,
+       NULL,
+       {
+@@ -853,10 +853,11 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       "gambatte_gb_link_mode",
+       "Game Link Mode",
+       "Link Mode",
+-      "When enabling networked Game Link functionality, specify whether current instance should run as a server or client.",
++      "How this Game Boy reaches another one. Not Connected leaves the link port empty. To cable this Game Boy to another one running in the same frontend, choose Link Cable for both; the frontend decides what is cabled to what and must support the link interface, and where it does not, Link Cable behaves as Not Connected. The two Network modes instead join two frontends over a socket, one running as server and the other as client.",
+       NULL,
+       "gb_link",
+       {
++         { "Link Cable",     NULL },
+          { "Not Connected",  NULL },
+          { "Network Server", NULL },
+          { "Network Client", NULL },
+diff --git a/libgambatte/libretro/link_ports.cpp b/libgambatte/libretro/link_ports.cpp
+new file mode 100644
+index 0000000..cb2a8cb
+--- /dev/null
++++ b/libgambatte/libretro/link_ports.cpp
+@@ -0,0 +1,173 @@
++#include "link_ports.h"
++
++LinkPorts::LinkPorts()
++	: link_(0)
++	, count_(0)
++	, start_(0)
++	, carry_(0)
++	, ran_(0)
++{
++	unsigned i;
++
++	for (i = 0; i < MAX_PORTS; i++)
++	{
++		ports_[i] = 0;
++		grant_[i] = RETRO_LINK_UNBOUNDED;
++	}
++}
++
++void LinkPorts::setInterface(const struct retro_link_interface *link)
++{
++	link_ = link;
++}
++
++void LinkPorts::add(LinkPort *port)
++{
++	unsigned i;
++
++	for (i = 0; i < count_; i++)
++		if (ports_[i] == port)
++			return;
++	if (count_ < MAX_PORTS)
++		ports_[count_++] = port;
++}
++
++bool LinkPorts::attached() const
++{
++	unsigned i;
++
++	for (i = 0; i < count_; i++)
++		if (ports_[i]->handle())
++			return true;
++	return false;
++}
++
++uint64_t LinkPorts::tick() const
++{
++	return start_ + (uint64_t)(carry_ + ran_) * SAMPLE_TICKS;
++}
++
++void LinkPorts::restart()
++{
++	unsigned i;
++
++	start_ = 0;
++	carry_ = 0;
++	ran_ = 0;
++	for (i = 0; i < MAX_PORTS; i++)
++		grant_[i] = RETRO_LINK_UNBOUNDED;
++}
++
++/* An instruction run past a grant or the span's end counts as stopping there,
++ * so no port is told it stands past either. */
++uint64_t LinkPorts::reported(unsigned i, uint64_t now) const
++{
++	uint64_t end = start_ + SPAN;
++	uint64_t local = now < end ? now : end;
++
++	if (grant_[i] != RETRO_LINK_UNBOUNDED && grant_[i] < local)
++		local = grant_[i];
++	return local;
++}
++
++void LinkPorts::advance(bool frameStart)
++{
++	struct retro_link_wait waits[MAX_PORTS];
++	unsigned listed[MAX_PORTS];
++	uint64_t now = tick();
++	uint64_t end = start_ + SPAN;
++	uint64_t earliest = RETRO_LINK_UNBOUNDED;
++	unsigned n = 0;
++	unsigned i;
++
++	for (i = 0; i < count_; i++)
++	{
++		struct retro_link_wait *w = &waits[n];
++
++		if (!(w->handle = ports_[i]->handle()))
++			continue;
++		w->local_tick = frameStart ? start_ : reported(i, now);
++		ports_[i]->ask(now, end, w->safe_tick, w->request_tick);
++		w->grant = RETRO_LINK_UNBOUNDED;
++		/* Any value but RETRO_LINK_WAKE_NONE asks for reports. */
++		w->wake_flags = RETRO_LINK_WAKE_TOPOLOGY;
++		if (ports_[i]->onBus() && w->safe_tick < earliest)
++			earliest = w->safe_tick;
++		listed[n++] = i;
++	}
++
++	if (n == 1)
++		waits[0].grant = link_->advance(waits[0].handle, waits[0].local_tick,
++				waits[0].safe_tick, waits[0].request_tick, &waits[0].wake_flags);
++	else if (n > 1)
++	{
++		for (i = 0; i < n; i++)
++			if (waits[i].request_tick > earliest)
++				waits[i].request_tick = earliest > waits[i].local_tick
++					? earliest : waits[i].local_tick;
++		link_->advance_multi(waits, n);
++	}
++
++	for (i = 0; i < n; i++)
++	{
++		grant_[listed[i]] = waits[i].grant;
++		ports_[listed[i]]->answered(now, waits[i].grant, waits[i].wake_flags);
++	}
++}
++
++void LinkPorts::frameStart()
++{
++	ran_ = 0;
++	advance(true);
++}
++
++unsigned LinkPorts::budget(unsigned wanted)
++{
++	uint64_t end = start_ + SPAN;
++
++	for (;;)
++	{
++		uint64_t now = tick();
++		uint64_t limit = end;
++		unsigned i;
++
++		for (i = 0; i < count_; i++)
++			if (ports_[i]->handle() && grant_[i] != RETRO_LINK_UNBOUNDED && grant_[i] < limit)
++				limit = grant_[i];
++
++		if (limit >= now + SAMPLE_TICKS)
++		{
++			uint64_t fit = (limit - now) / SAMPLE_TICKS;
++			unsigned samples = fit < wanted ? (unsigned)fit : wanted;
++
++			for (i = 0; i < count_; i++)
++				if (ports_[i]->handle())
++					ports_[i]->running(now);
++			return samples;
++		}
++		if (now >= end && limit == end)
++			return 0;
++		advance(false);
++	}
++}
++
++void LinkPorts::produced(unsigned samples)
++{
++	unsigned i;
++
++	ran_ += samples;
++	for (i = 0; i < count_; i++)
++		if (ports_[i]->handle())
++			ports_[i]->stopped();
++}
++
++/* The frame-end publish: budget() has run the machine to the span's end and
++ * every grant to it, so each port reports the end as its tick and asks for
++ * nothing more. What an instruction ran past the end is the next span's. */
++void LinkPorts::frameEnd()
++{
++	advance(false);
++	carry_ = carry_ + ran_ - FRAME_SAMPLES;
++	ran_ = 0;
++	start_ += SPAN;
++}
+diff --git a/libgambatte/libretro/link_ports.h b/libgambatte/libretro/link_ports.h
+new file mode 100644
+index 0000000..ed07ad6
+--- /dev/null
++++ b/libgambatte/libretro/link_ports.h
+@@ -0,0 +1,85 @@
++#ifndef _LINK_PORTS_H
++#define _LINK_PORTS_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <libretro.h>
++
++/* One port of the frontend's link bus, driven by LinkPorts. Ticks are link
++ * ticks of 1/8388608 s, four to a sample of the machine's sound. */
++class LinkPort
++{
++	public:
++		virtual ~LinkPort() {}
++
++		/* NULL when not attached. */
++		virtual retro_link_port_t *handle() const = 0;
++
++		/* Whether the port is on a bus, i.e. peers() gives it an index. */
++		virtual bool onBus() const = 0;
++
++		/* The promise and request of an advance made with the machine at
++		 * `tick`, in a span ending at `frameEnd`. */
++		virtual void ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request) = 0;
++
++		/* The advance returned `grant`; takes every message it made
++		 * receivable. */
++		virtual void answered(uint64_t tick, uint64_t grant, uint32_t wakeFlags) = 0;
++
++		/* The machine runs from `tick` until stopped(). Anything the machine
++		 * reports outside such a chunk, as while a state is saved, is not
++		 * emulation and must not move the link. */
++		virtual void running(uint64_t tick) = 0;
++		virtual void stopped() = 0;
++};
++
++/* The machine's clock on the link while a port is attached: every retro_run
++ * is one Game Boy frame of SPAN ticks, run in chunks no longer than the
++ * grants allow, between a frame-start advance and a frame-end publish. */
++class LinkPorts
++{
++	public:
++		enum { SAMPLE_TICKS = 4, FRAME_SAMPLES = 35112, SPAN = FRAME_SAMPLES * SAMPLE_TICKS };
++
++		LinkPorts();
++
++		void setInterface(const struct retro_link_interface *link);
++		void add(LinkPort *port);
++		bool attached() const;
++
++		/* Where the machine stands: the frame-start tick plus every sample it
++		 * has run since, the carry from the previous frame included. */
++		uint64_t tick() const;
++
++		/* A game is loaded: the clock starts again at 0. */
++		void restart();
++
++		void frameStart();
++
++		/* How many samples the machine may run next, at most `wanted`; 0 once
++		 * it has reached the end of the span. Advances as often as it needs. */
++		unsigned budget(unsigned wanted);
++		void produced(unsigned samples);
++
++		void frameEnd();
++
++	private:
++		enum { MAX_PORTS = 2 };
++
++		void advance(bool frameStart);
++		uint64_t reported(unsigned i, uint64_t now) const;
++
++		const struct retro_link_interface *link_;
++		LinkPort *ports_[MAX_PORTS];
++		uint64_t grant_[MAX_PORTS];
++		unsigned count_;
++
++		/* The frame-start tick, the samples run past the previous span's end
++		 * and the samples run in this span. */
++		uint64_t start_;
++		unsigned long carry_;
++		unsigned long ran_;
++};
++
++#endif
+diff --git a/libgambatte/libretro/link_serial.cpp b/libgambatte/libretro/link_serial.cpp
+new file mode 100644
+index 0000000..2ef4423
+--- /dev/null
++++ b/libgambatte/libretro/link_serial.cpp
+@@ -0,0 +1,512 @@
++#include "link_serial.h"
++
++#include <string.h>
++
++#include "gambatte_log.h"
++
++/* Ticks in a serial transfer at normal speed, and at the Game Boy Color's
++ * faster 262144 Hz rate. Both are what gambatte itself schedules -- 4096 and
++ * 128 cycles -- doubled into link ticks. */
++#define LINK_XFER_NORMAL ((uint64_t)8192)
++#define LINK_XFER_FAST ((uint64_t)256)
++
++/* Rendezvous roughly every quarter of a transfer.
++ *
++ * The horizon is how far two machines may drift apart, and it is also how stale
++ * the peer's serial register can be when this one clocks a byte out of it. A
++ * game arms its end -- writes SB, then SC -- and then waits, so the value is
++ * settled well before it is read, and a quarter of a byte time (244us of a
++ * millisecond) is comfortably inside the gap every link protocol leaves between
++ * bytes. Real ones leave far more: a Pokemon trade moves a byte every few
++ * milliseconds and Tetris one a frame.
++ *
++ * The floor is cost. Every grain is a rendezvous between two emulation threads,
++ * so this cannot go much lower without both cores spending their time
++ * synchronising instead of emulating. The fast figure is a quarter of a fast
++ * transfer by the same reasoning and is thirty-two times as expensive; it is
++ * paid only while a Game Boy Color is actually running its link at 256 kHz,
++ * which almost nothing does. */
++#define LINK_GRAIN_NORMAL ((uint64_t)2048)
++#define LINK_GRAIN_FAST ((uint64_t)64)
++
++/* Bus message. Packed by hand rather than shipped as a struct: both ends are
++ * the same build today, but protocol_id exists so that another Game Boy core
++ * could speak this later, and by then a shared struct layout would be an
++ * assumption nobody remembers having made. */
++enum
++{
++	LS_STATE = 1,
++	LS_CLOCK
++};
++
++enum
++{
++	LS_FLAG_ARMED = 1,
++	LS_FLAG_FAST = 2
++};
++
++#define LS_MSG_SIZE 8
++
++LinkSerial::LinkSerial()
++	: link_(0)
++	, port_(0)
++	, handle_(0)
++	, selfId_(0)
++	, peers_(0)
++	, onBus_(false)
++	, now_(0)
++	, lastRaw_(0)
++	, haveRaw_(false)
++	, doubleSpeed_(false)
++	, running_(false)
++	, horizon_(LINK_GRAIN_NORMAL)
++	, grain_(LINK_GRAIN_NORMAL)
++	, fastSeen_(false)
++	, promise_(0)
++	, lastStamp_(0)
++	, peerSb_(0xFF)
++	, peerArmed_(false)
++	, lastSb_(0)
++	, lastFlags_(0)
++	, published_(false)
++	, busyUntil_(0)
++	, busy_(false)
++	, clockReady_(false)
++	, clockAt_(0)
++	, clockSb_(0xFF)
++	, clockFast_(false)
++	, pendingCount_(0)
++{
++	memset(pending_, 0, sizeof(pending_));
++}
++
++LinkSerial::~LinkSerial()
++{
++	stop();
++}
++
++void LinkSerial::setInterface(const struct retro_link_interface *link, unsigned port)
++{
++	link_ = link;
++	port_ = port;
++}
++
++bool LinkSerial::start()
++{
++	if (handle_)
++		return true;
++	if (!link_)
++		return false;
++
++	handle_ = link_->attach(port_, LINK_SERIAL_PROTOCOL, LINK_SERIAL_CLOCK_RATE);
++	if (!handle_)
++	{
++		gambatte_log(RETRO_LOG_WARN, "Link cable: the frontend refused port %u\n", port_);
++		return false;
++	}
++
++	/* A port attached afresh starts a timeline of its own. */
++	now_ = 0;
++	haveRaw_ = false;
++	running_ = false;
++	fastSeen_ = false;
++	promise_ = 0;
++	lastStamp_ = 0;
++	pendingCount_ = 0;
++	published_ = false;
++	clockReady_ = false;
++	busy_ = false;
++	refreshPeers();
++	gambatte_log(RETRO_LOG_INFO, "Link cable: attached to port %u, %u machine(s) on the wire\n",
++	             port_, peers_);
++	return true;
++}
++
++void LinkSerial::stop()
++{
++	if (!handle_)
++		return;
++
++	link_->detach(handle_);
++	handle_ = 0;
++	peers_ = 0;
++	onBus_ = false;
++	selfId_ = 0;
++	pendingCount_ = 0;
++	clockReady_ = false;
++	busy_ = false;
++	running_ = false;
++}
++
++void LinkSerial::reset()
++{
++	/* The cycle counter starts again from zero; the next chunk re-anchors on
++	 * it. Whatever this machine had offered or was shifting is gone with its
++	 * registers, so its state goes out again. */
++	haveRaw_ = false;
++	published_ = false;
++	busy_ = false;
++}
++
++uint64_t LinkSerial::transferTicks(bool fastCgb) const
++{
++	uint64_t ticks = fastCgb ? LINK_XFER_FAST : LINK_XFER_NORMAL;
++
++	/* gambatte schedules a transfer as a fixed number of CPU cycles, and a CPU
++	 * cycle is half as long in double speed, so the same transfer takes half the
++	 * link ticks. That is the hardware's behaviour, not an approximation of it:
++	 * a Game Boy Color in double speed really does clock its serial port twice
++	 * as fast. */
++	return doubleSpeed_ ? (ticks >> 1) : ticks;
++}
++
++void LinkSerial::note(unsigned long cc, bool doubleSpeed)
++{
++	doubleSpeed_ = doubleSpeed;
++
++	if (!haveRaw_)
++	{
++		haveRaw_ = true;
++		lastRaw_ = cc;
++	}
++	else if (cc > lastRaw_)
++	{
++		now_ += (uint64_t)(cc - lastRaw_) << (doubleSpeed ? 0 : 1);
++		lastRaw_ = cc;
++	}
++	else if (cc < lastRaw_)
++	{
++		/* gambatte rebases its cycle counter whenever it passes 2^31, so a step
++		 * backwards is bookkeeping rather than time travel. */
++		lastRaw_ = cc;
++	}
++
++	settle();
++}
++
++/* A transfer this machine took part in has run its course. */
++void LinkSerial::settle()
++{
++	if (busy_ && now_ >= busyUntil_)
++	{
++		busy_ = false;
++		published_ = false;
++	}
++}
++
++void LinkSerial::wire(uint64_t tick, unsigned char type, unsigned char sb, unsigned char flags)
++{
++	unsigned char msg[LS_MSG_SIZE];
++
++	/* Never before the promise this port has published, which peers may
++	 * already have run up to, nor before an earlier message. */
++	if (tick < promise_)
++		tick = promise_;
++	if (tick < lastStamp_)
++		tick = lastStamp_;
++	lastStamp_ = tick;
++
++	memset(msg, 0, sizeof(msg));
++	msg[0] = type;
++	msg[1] = (unsigned char)selfId_;
++	msg[2] = sb;
++	msg[3] = flags;
++	link_->send_msg(handle_, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
++}
++
++void LinkSerial::publish(unsigned char sb, unsigned char sc)
++{
++	unsigned char flags = 0;
++	unsigned char out;
++
++	/* Nobody on the wire to tell. A game polling for a partner flips SC
++	 * thousands of times a second, and a message for each would slow a Game
++	 * Boy playing alone, Super R.C. Pro-Am to half speed. Left unpublished,
++	 * so the state goes out as soon as a peer joins (refreshPeers clears
++	 * published_ too). */
++	if (peers_ < 2)
++	{
++		published_ = false;
++		return;
++	}
++
++	/* Armed means the guest has set the transfer bit and is waiting to be
++	 * clocked. A machine in the middle of a transfer is NOT armed even though
++	 * that bit is still set: the peer's byte is shifted into SB as the transfer
++	 * runs, so what the register holds part way through is half of each byte and
++	 * belongs to nobody. Saying so keeps a peer that clocks during it from
++	 * reading the wreckage.
++	 *
++	 * The transfer SPEED is deliberately not published. SC bit 1 selects the Game
++	 * Boy Color's faster clock, but an original Game Boy reads it back as 1
++	 * whatever was written -- gambatte ORs 0x7E into every SC write, as the
++	 * hardware's unused bits do -- so a state carrying it would call every DMG on
++	 * the wire fast. Speed belongs to whichever machine clocks the transfer, and
++	 * that is what LS_CLOCK carries. */
++	if ((sc & 0x80) && !busy_)
++		flags |= LS_FLAG_ARMED;
++
++	out = (flags & LS_FLAG_ARMED) ? sb : 0xFF;
++
++	if (published_ && out == lastSb_ && flags == lastFlags_)
++		return;
++
++	lastSb_ = out;
++	lastFlags_ = flags;
++	published_ = true;
++
++	/* Stamped a horizon ahead, which is the promise this machine published to
++	 * the bus and has to keep. A peer reading it at that tick is reading a
++	 * register this one settled a horizon ago -- which is exactly the delay a
++	 * cable's own length would not give you, and is the price of letting two
++	 * machines run without asking each other's permission every cycle. */
++	wire(now_ + horizon_, LS_STATE, out, flags);
++}
++
++void LinkSerial::queue(const Pending &msg)
++{
++	if (pendingCount_ >= PENDING_MAX)
++	{
++		/* Nothing sane fills this: a peer publishes on change, and it cannot change
++		 * more than a handful of times inside one horizon, because it can never be
++		 * more than one ahead of this machine.
++		 *
++		 * So this drops the message and says so, rather than making room by acting
++		 * on an older one early. Acting early would change what the guest reads at a
++		 * moment decided by how many messages happened to have arrived, which is
++		 * wall-clock luck, and that is the one thing that must not reach a guest two
++		 * netplay peers are both replaying. */
++		gambatte_log(RETRO_LOG_WARN,
++			"Link cable: inbox full, dropping a message the horizon should have made"
++			" impossible\n");
++		return;
++	}
++	pending_[pendingCount_++] = msg;
++}
++
++void LinkSerial::apply(const Pending &msg)
++{
++	switch (msg.type)
++	{
++	case LS_STATE:
++		peerSb_ = msg.sb;
++		peerArmed_ = (msg.flags & LS_FLAG_ARMED) != 0;
++		break;
++	case LS_CLOCK:
++		clockReady_ = true;
++		clockAt_ = msg.tick;
++		clockSb_ = msg.sb;
++		clockFast_ = (msg.flags & LS_FLAG_FAST) != 0;
++		break;
++	default:
++		break;
++	}
++}
++
++void LinkSerial::applyDue()
++{
++	while (pendingCount_ > 0 && pending_[0].tick <= now_)
++	{
++		apply(pending_[0]);
++		memmove(&pending_[0], &pending_[1], sizeof(Pending) * (pendingCount_ - 1));
++		--pendingCount_;
++	}
++
++	/* A clock nobody answered. The guest was not armed when the peer drove the
++	 * line, so this machine took no part in that transfer and must not take part
++	 * in it later either: leaving it standing would hand the byte to whatever
++	 * the game arms NEXT, one transfer out of step, and a link protocol that
++	 * slips a byte never recovers. */
++	if (clockReady_ && now_ > clockAt_ + transferTicks(clockFast_))
++		clockReady_ = false;
++}
++
++void LinkSerial::drain()
++{
++	const unsigned char *buf;
++	uint64_t tick;
++	unsigned from;
++	size_t len;
++
++	/* Every message that can be handed out is taken, a size this driver
++	 * does not speak included, so none holds up those behind it. */
++	while ((buf = (const unsigned char*)link_->peek(handle_, &tick, &from, &len)) != 0)
++	{
++		if (len == LS_MSG_SIZE)
++		{
++			Pending msg;
++			msg.tick = tick;
++			msg.type = buf[0];
++			msg.sb = buf[2];
++			msg.flags = buf[3];
++			queue(msg);
++		}
++		link_->recv_msg(handle_, &tick, &from, 0, &len);
++	}
++}
++
++void LinkSerial::refreshPeers()
++{
++	unsigned was = peers_;
++	unsigned count = 0;
++	int id;
++
++	id = link_->peers(handle_, &count);
++	onBus_ = id >= 0;
++	if (id < 0)
++	{
++		selfId_ = 0;
++		peers_ = 0;
++	}
++	else if (count > 2)
++	{
++		/* The bus is protocol-agnostic and will happily join five machines; a
++		 * Game Boy link cable joins two. The four-player adapter existed, but
++		 * gambatte does not emulate it, so carrying a third machine's bytes
++		 * would be inventing a transfer rather than reproducing one. */
++		gambatte_log(RETRO_LOG_WARN,
++		             "Link cable: %u machines on one wire; a Game Boy link cable carries 2\n", count);
++		selfId_ = 0;
++		peers_ = 0;
++	}
++	else
++	{
++		selfId_ = id;
++		peers_ = count;
++	}
++
++	if (peers_ != was)
++	{
++		/* Forget the other end, and say everything again.
++		 *
++		 * What was on the wire a moment ago is not evidence about what is on it
++		 * now: a lead that has moved may be joining two different machines, and
++		 * even the same one has been running unwatched in the meantime. Keeping
++		 * the last state read would let a machine clock a byte out of a register
++		 * it has not been told the contents of since before the cable moved.
++		 *
++		 * And a machine cabled in after the last change would otherwise never hear
++		 * a state at all, leaving both ends waiting to be told the other was
++		 * there. Anything already in flight belonged to the old cable and goes
++		 * with it. */
++		peerSb_ = 0xFF;
++		peerArmed_ = false;
++		published_ = false;
++		clockReady_ = false;
++		pendingCount_ = 0;
++		gambatte_log(RETRO_LOG_INFO, "Link cable: %u machine(s) on the wire, this one is %d\n",
++		             peers_, selfId_);
++	}
++}
++
++void LinkSerial::ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request)
++{
++	grain_ = fastSeen_ ? LINK_GRAIN_FAST : LINK_GRAIN_NORMAL;
++	horizon_ = grain_;
++
++	if (promise_ < tick + horizon_)
++		promise_ = tick + horizon_;
++	safe = promise_;
++
++	request = tick + grain_;
++	if (request > promise_)
++		request = promise_;
++	if (request > frameEnd)
++		request = frameEnd;
++}
++
++void LinkSerial::answered(uint64_t tick, uint64_t grant, uint32_t wakeFlags)
++{
++	(void)grant;
++
++	if (wakeFlags & RETRO_LINK_WAKE_TOPOLOGY)
++		refreshPeers();
++	drain();
++
++	if (now_ < tick)
++		now_ = tick;
++	applyDue();
++	settle();
++}
++
++void LinkSerial::running(uint64_t tick)
++{
++	running_ = true;
++	haveRaw_ = false;
++	if (now_ < tick)
++		now_ = tick;
++	applyDue();
++	settle();
++}
++
++void LinkSerial::stopped()
++{
++	running_ = false;
++}
++
++void LinkSerial::tick(unsigned long cc, bool doubleSpeed, unsigned char sb, unsigned char sc)
++{
++	if (!handle_ || !running_)
++		return;
++
++	note(cc, doubleSpeed);
++	applyDue();
++	publish(sb, sc);
++}
++
++bool LinkSerial::check(unsigned char out, unsigned char &in, bool &fastCgb)
++{
++	/* `out` is this machine's own serial register, which the network version
++	 * writes back down the socket here. Nothing does with it: the peer read this
++	 * machine's register out of the state it published, a horizon ago, because
++	 * on a real cable the byte is already sitting in the shift register when the
++	 * clock arrives -- there is nothing to ask for and nobody to ask. */
++	(void)out;
++
++	if (!handle_ || !running_ || peers_ < 2)
++		return false;
++
++	/* The queue was drained when the last advance returned, and nothing
++	 * receivable can have arrived since. */
++	applyDue();
++
++	if (!clockReady_ || now_ < clockAt_)
++		return false;
++
++	clockReady_ = false;
++	in = clockSb_;
++	fastCgb = clockFast_;
++	fastSeen_ = clockFast_;
++
++	busy_ = true;
++	busyUntil_ = now_ + transferTicks(clockFast_);
++	published_ = false;
++	return true;
++}
++
++unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
++{
++	if (!handle_ || peers_ < 2)
++		return 0xFF;
++
++	applyDue();
++	fastSeen_ = fastCgb;
++
++	/* Announced a horizon out, not at this instant. The peer may have run as far
++	 * as this machine's published horizon and no further, so a transfer stamped
++	 * there is one it is guaranteed not to have passed -- which is the whole
++	 * reason the promise exists. It also means the peer's half of the transfer
++	 * starts a horizon after this machine's; the two interrupts land that far
++	 * apart, and no link protocol notices, because on real hardware the gap
++	 * between one byte and the next is measured in milliseconds. */
++	wire(now_ + horizon_, LS_CLOCK, data, fastCgb ? LS_FLAG_FAST : 0);
++
++	busy_ = true;
++	busyUntil_ = now_ + transferTicks(fastCgb);
++	published_ = false;
++
++	/* What the other end had in its register. An unarmed peer reads back as the
++	 * 0xFF of an open line, which is what a Game Boy clocking a cable with
++	 * nothing listening on it gets, and what the game is written to expect. */
++	return peerArmed_ ? peerSb_ : 0xFF;
++}
+diff --git a/libgambatte/libretro/link_serial.h b/libgambatte/libretro/link_serial.h
+new file mode 100644
+index 0000000..c0f2186
+--- /dev/null
++++ b/libgambatte/libretro/link_serial.h
+@@ -0,0 +1,190 @@
++#ifndef _LINK_SERIAL_H
++#define _LINK_SERIAL_H
++
++#include <gambatte.h>
++#include <stdint.h>
++
++#include <libretro.h>
++
++#include "link_ports.h"
++
++/* Names the emulated wire. Peers whose ids differ are never joined, which is
++ * what keeps a Game Boy link lead out of a Game Boy Advance's socket: mGBA's
++ * driver calls its cable "gba-sio" and the two protocols have nothing in
++ * common but the shape of the connector. */
++#define LINK_SERIAL_PROTOCOL "gb-sio"
++
++/* Twice 4194304, the Game Boy's normal CPU clock. See the note on now_. */
++#define LINK_SERIAL_CLOCK_RATE 8388608
++
++/* A Game Boy link cable carried by the frontend's link bus.
++ *
++ * NetSerial's job done without a socket. The network version works and is the
++ * only way two frontends on two machines can be joined, but it pays for that
++ * with a blocking socket read in the middle of the emulation loop and with a
++ * wire protocol that has no shared clock: whichever end asks first waits for
++ * the other, and how long it waits is wall-clock luck. Two cores in ONE
++ * process can do better, and have to -- a frontend that draws every handheld
++ * into one frame cannot afford one of them stalling on a socket, and a netplay
++ * session replaying the same inputs on two peers has to reach the same answer
++ * both times.
++ *
++ * What a core cannot do is find the other core by itself. A frontend that runs
++ * several at once generally loads each from its own copy of the shared library,
++ * so two Game Boys share no globals whatsoever; the frontend is the only thing
++ * they have in common, which is why the bus lives there and is reached through
++ * RETRO_ENVIRONMENT_GET_LINK_INTERFACE.
++ *
++ * WHAT CROSSES. A Game Boy's serial port is two machines and one wire, and
++ * unlike a Game Boy Advance's it has no notion of a parent: whichever unit
++ * selects the internal clock (SC bit 0) drives the transfer, and that is a
++ * choice the GUEST makes, both ends being identical hardware. So there are only
++ * two messages. A machine says what its serial register holds and whether it is
++ * armed (LS_STATE), and a machine that clocks a transfer says so (LS_CLOCK).
++ * Everything else -- which end is master, how long a byte takes, when the
++ * interrupt fires -- each end decides for itself out of what it already knows,
++ * exactly as the hardware does.
++ *
++ * WHAT DOES NOT. The four-player adapter, the Super Game Boy's link and the
++ * Game Boy Printer are not carried: gambatte emulates none of them, and a bus
++ * that quietly joined three Game Boys would produce transfers no real cable
++ * could. Anything past a pair is refused, and both machines fall back to the
++ * 0xFF an unanswered cable gives.
++ */
++class LinkSerial : public gambatte::SerialIO, public LinkPort
++{
++	public:
++		LinkSerial();
++		virtual ~LinkSerial();
++
++		/* Remember the bus. Called once, from retro_init, whether or not the
++		 * cable is ever switched on: the interface stays valid for the life of
++		 * the core and holding it costs nothing. */
++		void setInterface(const struct retro_link_interface *link, unsigned port);
++		bool available() const { return link_ != 0; }
++
++		bool start();
++		void stop();
++
++		/* The console's reset button. The cable stays plugged in and the link
++		 * keeps its ticks, its promise, the messages received and what the
++		 * peer last latched; only this machine's own side of the wire starts
++		 * again, with its registers. */
++		void reset();
++
++		/* LinkPort. */
++		virtual retro_link_port_t *handle() const { return handle_; }
++		virtual bool onBus() const { return handle_ != 0 && onBus_; }
++		virtual void ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request);
++		virtual void answered(uint64_t tick, uint64_t grant, uint32_t wakeFlags);
++		virtual void running(uint64_t tick);
++		virtual void stopped();
++
++		/* SerialIO. */
++		virtual bool check(unsigned char out, unsigned char &in, bool &fastCgb);
++		virtual unsigned char send(unsigned char data, bool fastCgb);
++		virtual void tick(unsigned long cc, bool doubleSpeed,
++		                  unsigned char sb, unsigned char sc);
++
++	private:
++		/* A message from a peer, held until this machine's clock reaches the
++		 * tick it was stamped with.
++		 *
++		 * Acting on one the moment it arrives is the whole difference between a
++		 * link that replays and one that does not: WHEN it arrives is a
++		 * wall-clock accident, when its tick comes round is not. */
++		struct Pending
++		{
++			uint64_t tick;
++			unsigned char type;
++			unsigned char sb;
++			unsigned char flags;
++		};
++
++		enum { PENDING_MAX = 16 };
++
++		void publish(unsigned char sb, unsigned char sc);
++		void drain();
++		void queue(const Pending &msg);
++		void apply(const Pending &msg);
++		void applyDue();
++		void settle();
++		void refreshPeers();
++		void note(unsigned long cc, bool doubleSpeed);
++		uint64_t transferTicks(bool fastCgb) const;
++		void wire(uint64_t tick, unsigned char type, unsigned char sb, unsigned char flags);
++
++		const struct retro_link_interface *link_;
++		unsigned port_;
++		retro_link_port_t *handle_;
++
++		int selfId_;
++		unsigned peers_;
++		bool onBus_;
++
++		/* This machine's position on the link timeline, in ticks of a clock
++		 * running at twice the Game Boy's normal 4.194304 MHz.
++		 *
++		 * Twice, so that double speed is expressible. gambatte's cycle counter
++		 * is not a real-time clock: it advances one tick per CPU cycle and the
++		 * CPU cycle itself halves in double speed, which is exactly what makes a
++		 * serial transfer's fixed cycle count come out twice as fast on a Game
++		 * Boy Color running flat out, the way the hardware does. Handing those
++		 * raw cycles to the bus as a fixed rate would have it believe a machine
++		 * in double speed is running at twice real time and throttle it to half,
++		 * so the doubling is undone here instead.
++		 *
++		 * A chunk of emulation starts at the tick LinkPorts gives it, and the
++		 * cycle counter moves it on from the chunk's first reading. Readings
++		 * outside a chunk, as while a state is saved, are not emulation and
++		 * are ignored. */
++		uint64_t now_;
++		unsigned long lastRaw_;
++		bool haveRaw_;
++		bool doubleSpeed_;
++		bool running_;
++
++		/* How far ahead of itself this machine promises not to originate
++		 * anything, and how far it asks to run between rendezvous.
++		 *
++		 * Both follow the transfer speed, because the shortest transfer does: a
++		 * normal one is 8192 ticks and a Game Boy Color fast one is 256, and a
++		 * horizon that suited the first would swallow the second whole. */
++		uint64_t horizon_;
++		uint64_t grain_;
++		bool fastSeen_;
++
++		/* The highest promise published, below which nothing is stamped, and
++		 * the last stamp, below which nothing later is. */
++		uint64_t promise_;
++		uint64_t lastStamp_;
++
++		/* The peer's serial register, as of the last state it published that
++		 * this machine's clock has reached. */
++		unsigned char peerSb_;
++		bool peerArmed_;
++
++		/* What this machine last told the bus, so a game polling its own serial
++		 * registers in a loop does not flood the wire with identical states. */
++		unsigned char lastSb_;
++		unsigned char lastFlags_;
++		bool published_;
++
++		/* A transfer this machine is in the middle of, whether it clocked it or
++		 * was clocked: while one runs, the serial register is being shifted
++		 * through and holds nothing a peer should read. */
++		uint64_t busyUntil_;
++		bool busy_;
++
++		/* A transfer a peer has clocked, waiting for this machine's own clock to
++		 * reach the moment it starts. */
++		bool clockReady_;
++		uint64_t clockAt_;
++		unsigned char clockSb_;
++		bool clockFast_;
++
++		Pending pending_[PENDING_MAX];
++		unsigned pendingCount_;
++};
++
++#endif
+diff --git a/libgambatte/src/serial_io.h b/libgambatte/src/serial_io.h
+index dca4ca4..168a696 100644
+--- a/libgambatte/src/serial_io.h
++++ b/libgambatte/src/serial_io.h
+@@ -30,10 +30,20 @@ class SerialIO
+ 		virtual unsigned char send(unsigned char data, bool fastCgb) = 0;
+ 
+ 		/** Where this machine's clock stands, and what its serial registers
+-		  * hold. Called at every event boundary, and again after either register
+-		  * is written, so an implementation that has to place a transfer on a
+-		  * timeline it shares with another machine can, without having to guess
+-		  * when the write happened.
++		  * hold. Called from the top of every pass of CPU::process, so at the
++		  * start of every run, before its first instruction, and at every
++		  * event boundary; whenever the serial state is brought up to date --
++		  * at serial events, on reads and writes of SB, SC and IF, and when
++		  * the cycle counter is rebased -- and again after SB or SC is
++		  * written, so an implementation that has to place a transfer on a
++		  * timeline it shares with another machine can, without having to
++		  * guess when the write happened.
++		  *
++		  * Not only while the machine runs: saving a state calls this twice,
++		  * rebasing the cycle counter in between, so cc can also step back.
++		  * An implementation that keeps time by cc ignores the calls made
++		  * outside its own runs of emulation and takes a smaller cc as a
++		  * rebase.
+ 		  *
+ 		  * Not pure, and a no-op by default: a serial link over a socket has
+ 		  * nobody to agree a clock with and wants none of this.
+-- 
+2.53.0
+

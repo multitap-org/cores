@@ -1,0 +1,719 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 14:48:16 -0800
+Subject: [PATCH] libretro: carry the infrared port over the frontend's link
+ bus
+
+A Game Boy Color's infrared port is link port 1, "gbc-ir", at the
+cable's 8388608 ticks a second, and the frontend joins it like a cable.
+It is attached with the cable's port when Game Link Mode is Link Cable,
+on a Game Boy Color only: an original Game Boy and a Game Boy Advance
+have no such port. One message crosses, the LED changing, and every edge
+of a burst is stamped the same distance ahead, so no flash changes
+length.
+
+The two ports advance in one call, so neither waits on the other, and
+each asks for no more than the earlier of their promises. An LED changed
+by a reset or a loaded state is sent from inside the next run.
+
+The frame-start advance now counts every port's promise in that bound: a
+port learns that it has joined a bus only when that advance returns.
+
+Co-authored-by: Ryan McClelland <rymcclel@gmail.com>
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ Makefile.common                        |   3 +-
+ libgambatte/libretro/libretro.cpp      |  30 ++
+ libgambatte/libretro/link_infrared.cpp | 391 +++++++++++++++++++++++++
+ libgambatte/libretro/link_infrared.h   | 158 ++++++++++
+ libgambatte/libretro/link_ports.cpp    |   5 +-
+ 5 files changed, 585 insertions(+), 2 deletions(-)
+ create mode 100644 libgambatte/libretro/link_infrared.cpp
+ create mode 100644 libgambatte/libretro/link_infrared.h
+
+diff --git a/Makefile.common b/Makefile.common
+index 59851f5..0dde486 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -52,7 +52,8 @@ ifeq ($(HAVE_NETWORK),1)
+ 	SOURCES_CXX += \
+ 		$(CORE_DIR)/../libretro/net_serial.cpp \
+ 		$(CORE_DIR)/../libretro/link_ports.cpp \
+-		$(CORE_DIR)/../libretro/link_serial.cpp
++		$(CORE_DIR)/../libretro/link_serial.cpp \
++		$(CORE_DIR)/../libretro/link_infrared.cpp
+ endif
+ 
+ ifneq ($(STATIC_LINKING), 1)
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index d0c5da4..efd1537 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -11,6 +11,7 @@
+ #ifdef HAVE_NETWORK
+ #include "net_serial.h"
+ #include "link_serial.h"
++#include "link_infrared.h"
+ #endif
+ 
+ #if defined(__DJGPP__) && defined(__STRICT_ANSI__)
+@@ -1748,10 +1749,18 @@ static NetSerial gb_net_serial;
+ static LinkSerial gb_link_serial;
+ static SerialMode gb_serialMode = SERIAL_NONE;
+ 
++/* The Game Boy Color's infrared port, on a link port of its own: what a lead
++ * joins and what two units facing each other join are different things, and
++ * the frontend seats them separately. Only a Game Boy Color has one; an
++ * original Game Boy and a Game Boy Advance stay off that bus. */
++static LinkInfrared gb_link_infrared;
++static bool gb_has_infrared = false;
++
+ static LinkPorts link_ports;
+ 
+ static const struct retro_link_port_info link_port_list[] = {
+    { 0, LINK_SERIAL_PROTOCOL, "Link cable", LINK_SERIAL_CLOCK_RATE, 2, 0, 0 },
++   { 1, LINK_INFRARED_PROTOCOL, "Infrared port", LINK_INFRARED_CLOCK_RATE, 2, 0, 0 },
+    { 0, NULL, NULL, 0, 0, 0, 0 }
+ };
+ static int gb_NetworkPort = 12345;
+@@ -1812,8 +1821,10 @@ void retro_init(void)
+       link.ports             = link_port_list;
+       given = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link) ? &link : NULL;
+       gb_link_serial.setInterface(given, 0);
++      gb_link_infrared.setInterface(given, 1);
+       link_ports.setInterface(given);
+       link_ports.add(&gb_link_serial);
++      link_ports.add(&gb_link_infrared);
+    }
+ #endif
+ 
+@@ -1931,6 +1942,7 @@ void retro_deinit(void)
+ 
+ #ifdef HAVE_NETWORK
+    gb_link_serial.stop();
++   gb_link_infrared.stop();
+ #endif
+ }
+ 
+@@ -2673,6 +2685,17 @@ static void check_variables(bool startup)
+          break;
+    }
+ 
++   /* The infrared port is attached with the cable's, so a machine set to
++    * Not Connected attaches nothing. */
++   if (gb_serialMode == SERIAL_LINK_CABLE && gb_has_infrared
++         && gb_link_infrared.start())
++      gb.setInfraredIO(&gb_link_infrared);
++   else
++   {
++      gb_link_infrared.stop();
++      gb.setInfraredIO(NULL);
++   }
++
+    /* Show/hide core options */
+    update_option_visibility();
+ #endif
+@@ -2986,6 +3009,11 @@ bool retro_load_game(const struct retro_game_info *info)
+       return false;
+ #endif
+ 
++#ifdef HAVE_NETWORK
++   /* A Game Boy Advance runs these games and leaves the window out. */
++   gb_has_infrared = gb.isCgb() && !(flags & gambatte::GB::GBA_CGB);
++#endif
++
+    if (calendar_active && gb.rtcdata_size())
+       gambatte_log(RETRO_LOG_INFO, "RTC follows the frontend's calendar time.\n");
+ 
+@@ -3058,6 +3086,8 @@ void retro_unload_game()
+    /* Off the bus before the machine goes away. */
+    gb_link_serial.stop();
+    gb.setSerialIO(NULL);
++   gb_link_infrared.stop();
++   gb.setInfraredIO(NULL);
+ #endif
+    /* Clear per-game state so a subsequent retro_load_game with
+     * a different ROM doesn't see leftovers (palette autodetect
+diff --git a/libgambatte/libretro/link_infrared.cpp b/libgambatte/libretro/link_infrared.cpp
+new file mode 100644
+index 0000000..a5993db
+--- /dev/null
++++ b/libgambatte/libretro/link_infrared.cpp
+@@ -0,0 +1,391 @@
++#include "link_infrared.h"
++
++#include <string.h>
++
++#include "gambatte_log.h"
++
++/* How late a flash arrives, and how often two units in use rendezvous: 122
++ * microseconds, which is 512 cycles of an undoubled CPU.
++ *
++ * Light takes no time and this is not light, so it is as small as it can be
++ * afforded. Every edge is late by the same amount, which no receiver can see;
++ * what a game CAN see is its partner's answers arriving twice this late, once
++ * for each direction. The protocols leave room for that because the hardware
++ * needed it -- Pokemon waits two milliseconds before it answers and eight
++ * before it gives up -- and a game polling the port from a timer interrupt
++ * cannot resolve much under thirty microseconds to begin with.
++ *
++ * Smaller is a rendezvous between two machines that much more often. */
++#define IR_LATENCY ((uint64_t)1024)
++
++/* The horizon of a port nobody is using, about two milliseconds. A promise this
++ * long is still standing when the port wakes, and is what the first flash after
++ * that has to wait out -- once, at the head of a conversation, where every
++ * protocol is waiting for a button to be pressed anyway. */
++#define IR_IDLE_HORIZON ((uint64_t)16384)
++
++/* How long after its last flash a port still counts as in use: an eighth of a
++ * second. A unit that only ever transmits never switches its receiver on, so
++ * the LED itself has to keep the horizon short between one flash and the next.
++ * Also the silence across which an edge may go back to the ordinary latency. */
++#define IR_HOLD ((uint64_t)1048576)
++
++/* Bus message, packed by hand: see the note on LS_MSG_SIZE in link_serial.cpp. */
++enum
++{
++	IR_LEVEL = 1
++};
++
++#define IR_MSG_SIZE 8
++
++LinkInfrared::LinkInfrared()
++	: link_(0)
++	, port_(0)
++	, handle_(0)
++	, selfId_(0)
++	, peers_(0)
++	, onBus_(false)
++	, now_(0)
++	, lastRaw_(0)
++	, haveRaw_(false)
++	, running_(false)
++	, horizon_(IR_IDLE_HORIZON)
++	, promise_(0)
++	, rp_(0)
++	, led_(false)
++	, told_(false)
++	, delay_(IR_LATENCY)
++	, lastEdge_(0)
++	, lastStamp_(0)
++	, edgeSeen_(false)
++	, lit_(0)
++	, edgeHead_(0)
++	, edgeCount_(0)
++	, overflowed_(false)
++{
++	memset(edges_, 0, sizeof(edges_));
++}
++
++LinkInfrared::~LinkInfrared()
++{
++	stop();
++}
++
++void LinkInfrared::setInterface(const struct retro_link_interface *link, unsigned port)
++{
++	link_ = link;
++	port_ = port;
++}
++
++bool LinkInfrared::start()
++{
++	if (handle_)
++		return true;
++	if (!link_)
++		return false;
++
++	handle_ = link_->attach(port_, LINK_INFRARED_PROTOCOL, LINK_INFRARED_CLOCK_RATE);
++	if (!handle_)
++	{
++		gambatte_log(RETRO_LOG_WARN, "Infrared: the frontend refused port %u\n", port_);
++		return false;
++	}
++
++	/* A port attached afresh starts a timeline of its own, with its LED
++	 * dark until the game next writes RP. */
++	now_ = 0;
++	haveRaw_ = false;
++	running_ = false;
++	promise_ = 0;
++	rp_ = 0;
++	led_ = false;
++	delay_ = IR_LATENCY;
++	lastStamp_ = 0;
++	edgeSeen_ = false;
++	overflowed_ = false;
++	refreshPeers();
++	gambatte_log(RETRO_LOG_INFO, "Infrared: attached to port %u, %u unit(s) in view\n",
++	             port_, peers_);
++	return true;
++}
++
++void LinkInfrared::stop()
++{
++	if (!handle_)
++		return;
++
++	link_->detach(handle_);
++	handle_ = 0;
++	peers_ = 0;
++	onBus_ = false;
++	selfId_ = 0;
++	running_ = false;
++	forgetPeers();
++}
++
++void LinkInfrared::forgetPeers()
++{
++	lit_ = 0;
++	edgeHead_ = 0;
++	edgeCount_ = 0;
++}
++
++bool LinkInfrared::hot() const
++{
++	/* Either half of the port: the receiver switched on, or the LED lit. And
++	 * for a while after a flash, because a unit that only transmits writes
++	 * nothing but that one bit and is dark between flashes. */
++	if (rp_ & 0xC1)
++		return true;
++	return edgeSeen_ && now_ - lastEdge_ < IR_HOLD;
++}
++
++void LinkInfrared::begin(unsigned long cc, bool doubleSpeed)
++{
++	(void)doubleSpeed;
++
++	if (!running_)
++		return;
++	lastRaw_ = cc;
++	haveRaw_ = true;
++}
++
++void LinkInfrared::note(unsigned long cc, bool doubleSpeed)
++{
++	/* One tick a cycle in double speed and two outside it. A step backwards is
++	 * the counter having been rebased, which happens between chunks and which
++	 * begin() covers: it is given up rather than guessed at. */
++	if (haveRaw_ && cc > lastRaw_)
++		now_ += (uint64_t)(cc - lastRaw_) << (doubleSpeed ? 0 : 1);
++
++	lastRaw_ = cc;
++	haveRaw_ = true;
++}
++
++void LinkInfrared::wire(bool on)
++{
++	unsigned char msg[IR_MSG_SIZE];
++	uint64_t stamp;
++
++	/* The promise made to the bus has to be kept, and it may reach further
++	 * than the latency if it was made while the port was idle. Then the delay
++	 * grows to meet it and stays grown: this edge and the next must be moved
++	 * by the same amount. */
++	stamp = now_ + delay_;
++	if (stamp < promise_)
++	{
++		delay_ = promise_ - now_;
++		stamp = promise_;
++	}
++	if (stamp < lastStamp_)
++		stamp = lastStamp_;
++	lastStamp_ = stamp;
++
++	memset(msg, 0, sizeof(msg));
++	msg[0] = IR_LEVEL;
++	msg[1] = (unsigned char)selfId_;
++	msg[2] = on ? 1 : 0;
++	link_->send_msg(handle_, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
++}
++
++/* Sends the LED's state when it is not what the peers last heard. Only inside
++ * a chunk: nothing may be sent outside retro_run, and an edge needs the
++ * machine's clock. */
++void LinkInfrared::tell()
++{
++	if (!handle_ || !running_ || peers_ < 2 || told_ == led_)
++		return;
++
++	told_ = led_;
++	wire(led_);
++}
++
++void LinkInfrared::write(unsigned long cc, bool doubleSpeed, unsigned char rp)
++{
++	bool on = (rp & 1) != 0;
++
++	if (running_)
++		note(cc, doubleSpeed);
++	rp_ = rp;
++
++	if (on != led_)
++	{
++		led_ = on;
++
++		/* A new burst, if the last edge was long enough ago that nothing can
++		 * be timing the gap between the two. */
++		if (!edgeSeen_ || now_ - lastEdge_ >= IR_HOLD)
++			delay_ = IR_LATENCY;
++		edgeSeen_ = true;
++		lastEdge_ = now_;
++	}
++
++	tell();
++}
++
++void LinkInfrared::restored(unsigned char rp)
++{
++	/* No clock, and no chunk running: the cycle counter has just been
++	 * replaced. The machine stands where the last chunk left it, and the
++	 * peers hear of the LED as the next one starts. */
++	haveRaw_ = false;
++	rp_ = rp;
++	led_ = (rp & 1) != 0;
++}
++
++bool LinkInfrared::lit(unsigned long cc, bool doubleSpeed)
++{
++	if (!handle_ || peers_ < 2)
++		return false;
++
++	if (running_)
++		note(cc, doubleSpeed);
++	applyDue();
++	return lit_ != 0;
++}
++
++void LinkInfrared::apply(const Edge &edge)
++{
++	unsigned const bit = 1u << (edge.from < 31 ? edge.from : 31);
++
++	if (edge.on)
++		lit_ |= bit;
++	else
++		lit_ &= ~bit;
++}
++
++void LinkInfrared::queue(const Edge &edge)
++{
++	if (edgeCount_ >= EDGE_MAX)
++	{
++		/* A peer cannot have flashed this often inside one horizon, so this is
++		 * the reasoning being wrong rather than the buffer being small. The
++		 * oldest edge is acted on early to make room, which keeps the LED's
++		 * final state right at the cost of when it got there, and it is said
++		 * once. How many messages have arrived by a rendezvous is fixed by the
++		 * grants, so even this is the same on two peers replaying it. */
++		if (!overflowed_)
++		{
++			overflowed_ = true;
++			gambatte_log(RETRO_LOG_WARN,
++				"Infrared: more edges waiting than the horizon should allow;"
++				" acting on the oldest early\n");
++		}
++		apply(edges_[edgeHead_]);
++		edgeHead_ = (edgeHead_ + 1) % EDGE_MAX;
++		--edgeCount_;
++	}
++	edges_[(edgeHead_ + edgeCount_) % EDGE_MAX] = edge;
++	++edgeCount_;
++}
++
++void LinkInfrared::applyDue()
++{
++	while (edgeCount_ > 0 && edges_[edgeHead_].tick <= now_)
++	{
++		apply(edges_[edgeHead_]);
++		edgeHead_ = (edgeHead_ + 1) % EDGE_MAX;
++		--edgeCount_;
++	}
++}
++
++void LinkInfrared::drain()
++{
++	const unsigned char *buf;
++	uint64_t tick;
++	unsigned from;
++	size_t len;
++
++	/* Every message that can be handed out is taken, one this driver does
++	 * not speak included, so none holds up those behind it. */
++	while ((buf = (const unsigned char*)link_->peek(handle_, &tick, &from, &len)) != 0)
++	{
++		if (len == IR_MSG_SIZE && buf[0] == IR_LEVEL)
++		{
++			Edge edge;
++			edge.tick = tick;
++			edge.from = (unsigned char)(from < 255 ? from : 255);
++			edge.on = buf[2] & 1;
++			queue(edge);
++		}
++		if (!link_->recv_msg(handle_, &tick, &from, 0, &len))
++			break;
++	}
++}
++
++void LinkInfrared::refreshPeers()
++{
++	unsigned was = peers_;
++	unsigned count = 0;
++	int id;
++
++	id = link_->peers(handle_, &count);
++	onBus_ = id >= 0;
++	if (id < 0)
++	{
++		selfId_ = 0;
++		peers_ = 0;
++	}
++	else
++	{
++		selfId_ = id;
++		peers_ = count;
++	}
++
++	/* Forget who was lit, and say so again if this machine is. What was in
++	 * view a moment ago is not evidence about what is in view now, and a unit
++	 * that came into view since has never been told anything. The count may
++	 * not have changed -- one unit swapped for another leaves it at two -- so
++	 * the count alone cannot be trusted to say so. */
++	forgetPeers();
++	told_ = false;
++
++	if (peers_ != was)
++		gambatte_log(RETRO_LOG_INFO, "Infrared: %u unit(s) in view, this one is %d\n",
++		             peers_, selfId_);
++}
++
++void LinkInfrared::ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request)
++{
++	horizon_ = hot() ? IR_LATENCY : IR_IDLE_HORIZON;
++
++	if (promise_ < tick + horizon_)
++		promise_ = tick + horizon_;
++	safe = promise_;
++
++	/* Never more than its own horizon, which is what keeps two units from
++	 * each waiting for the other to go first: whichever has promised the
++	 * least is asking for no more than everybody has already promised it. */
++	request = tick + horizon_;
++	if (request > frameEnd)
++		request = frameEnd;
++}
++
++void LinkInfrared::answered(uint64_t tick, uint64_t grant, uint32_t wakeFlags)
++{
++	(void)grant;
++
++	if (wakeFlags & RETRO_LINK_WAKE_TOPOLOGY)
++		refreshPeers();
++	drain();
++
++	if (now_ < tick)
++		now_ = tick;
++	applyDue();
++}
++
++void LinkInfrared::running(uint64_t tick)
++{
++	running_ = true;
++	haveRaw_ = false;
++	if (now_ < tick)
++		now_ = tick;
++	applyDue();
++	tell();
++}
++
++void LinkInfrared::stopped()
++{
++	running_ = false;
++	haveRaw_ = false;
++}
+diff --git a/libgambatte/libretro/link_infrared.h b/libgambatte/libretro/link_infrared.h
+new file mode 100644
+index 0000000..d6f8c93
+--- /dev/null
++++ b/libgambatte/libretro/link_infrared.h
+@@ -0,0 +1,158 @@
++#ifndef _LINK_INFRARED_H
++#define _LINK_INFRARED_H
++
++#include <gambatte.h>
++#include <stdint.h>
++
++#include <libretro.h>
++
++#include "link_ports.h"
++
++/* Names the emulated wire, and keeps it apart from the link cable's: the two
++ * share a bus implementation and nothing else, and a core that attached its
++ * infrared port to a serial lead would be refused rather than heard. */
++#define LINK_INFRARED_PROTOCOL "gbc-ir"
++
++/* Twice 4194304, the Game Boy's normal CPU clock. See LinkSerial::now_. */
++#define LINK_INFRARED_CLOCK_RATE 8388608
++
++/* A Game Boy Color's infrared port carried by the frontend's link bus.
++ *
++ * The same bus the link cable rides, on a port of its own, because it is a
++ * different thing joining different machines: a lead goes where it is pushed
++ * in, and light goes wherever the top of the handheld is pointing. What the
++ * port is joined to is the frontend's decision here as there -- two units
++ * facing each other is its to judge -- and with nothing in view the bus grants
++ * without bound and the receiver sees the dark it always saw.
++ *
++ * WHAT CROSSES. One message: this machine's LED changed, and when. There is no
++ * byte, no clock and no handshake to carry, because the hardware has none --
++ * RP is a lamp and an eye, and every protocol over it is the game flashing the
++ * one and timing the other against its own timer. Pokemon tells a 0 from a 1 by
++ * whether the gap between two flashes is 183 or 366 microseconds, so the one
++ * thing this must not do is move two edges by different amounts.
++ *
++ * Which is why every edge is stamped the same distance ahead. The delay is the
++ * promise the bus needs anyway, and a flash arriving a tenth of a millisecond
++ * late is still exactly as long as it was sent.
++ *
++ * HOW MANY. The receiver reads lit while the LED of any unit on the bus is,
++ * however many the frontend joins.
++ *
++ * WHAT DOES NOT. The receiver's own behaviour -- it warms up, and it stops
++ * seeing a light that stays on -- is not modelled, nor is a unit seeing its own
++ * LED. Neither is anything that is not another Game Boy Color: a television
++ * remote, a Pocket Pikachu, or the port a HuC1 or HuC3 cartridge carries.
++ */
++class LinkInfrared : public gambatte::InfraredIO, public LinkPort
++{
++	public:
++		LinkInfrared();
++		virtual ~LinkInfrared();
++
++		/* Remember the bus. Called once, from retro_init. */
++		void setInterface(const struct retro_link_interface *link, unsigned port);
++
++		bool start();
++		void stop();
++
++		/* LinkPort. */
++		virtual retro_link_port_t *handle() const { return handle_; }
++		virtual bool onBus() const { return handle_ != 0 && onBus_; }
++		virtual void ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request);
++		virtual void answered(uint64_t tick, uint64_t grant, uint32_t wakeFlags);
++		virtual void running(uint64_t tick);
++		virtual void stopped();
++
++		/* InfraredIO. */
++		virtual void begin(unsigned long cc, bool doubleSpeed);
++		virtual void write(unsigned long cc, bool doubleSpeed, unsigned char rp);
++		virtual bool lit(unsigned long cc, bool doubleSpeed);
++		virtual void restored(unsigned char rp);
++
++	private:
++		/* A peer's LED changing, held until this machine's clock reaches the
++		 * tick it was stamped with. WHEN the message arrived is a wall-clock
++		 * accident; when its tick comes round is not. */
++		struct Edge
++		{
++			uint64_t tick;
++			unsigned char from;
++			unsigned char on;
++		};
++
++		/* Room for a peer toggling its LED as fast as a Game Boy can write a
++		 * register, for as long as an idle horizon lasts. */
++		enum { EDGE_MAX = 1024 };
++
++		void note(unsigned long cc, bool doubleSpeed);
++		void tell();
++		void wire(bool on);
++		void drain();
++		void queue(const Edge &edge);
++		void apply(const Edge &edge);
++		void applyDue();
++		void refreshPeers();
++		void forgetPeers();
++		bool hot() const;
++
++		const struct retro_link_interface *link_;
++		unsigned port_;
++		retro_link_port_t *handle_;
++
++		int selfId_;
++		unsigned peers_;
++		bool onBus_;
++
++		/* This machine's position on the link timeline, in ticks of a clock
++		 * running at twice the Game Boy's normal 4.194304 MHz -- see
++		 * LinkSerial::now_ for why twice. A chunk of emulation starts at the
++		 * tick LinkPorts gives it, and the cycle counter moves it on from the
++		 * reading begin() takes as the chunk starts. Outside a chunk nothing
++		 * moves it. */
++		uint64_t now_;
++		unsigned long lastRaw_;
++		bool haveRaw_;
++		bool running_;
++
++		/* How far ahead this machine promises not to flash, and the furthest
++		 * tick it has promised that for.
++		 *
++		 * Short while the port is in use and long while it is not, because a
++		 * horizon is paid for in rendezvous and two handhelds left facing each
++		 * other on a shelf should cost nearly nothing. The promise outlives the
++		 * horizon that made it: one given while the port was idle still binds
++		 * the first flash after it wakes. */
++		uint64_t horizon_;
++		uint64_t promise_;
++
++		/* RP as last written, the LED out of it, and the LED as the peers
++		 * were last told it is. The two differ when RP changed with no chunk
++		 * running, as a reset or a loaded state changes it, or with nobody in
++		 * view; the peers are told as the next chunk starts. */
++		unsigned char rp_;
++		bool led_;
++		bool told_;
++
++		/* How far ahead an edge is stamped, and the edges that decide it.
++		 *
++		 * The latency, unless a promise made while idle reaches further -- and
++		 * then it STAYS further for the rest of that burst, because the next
++		 * edge has to be moved by exactly as much as this one or the flash
++		 * between them changes length. It goes back only across a silence no
++		 * protocol times. */
++		uint64_t delay_;
++		uint64_t lastEdge_;
++		uint64_t lastStamp_;
++		bool edgeSeen_;
++
++		/* Which peers' LEDs are lit, one bit a peer, as of this machine's clock. */
++		unsigned lit_;
++
++		Edge edges_[EDGE_MAX];
++		unsigned edgeHead_;
++		unsigned edgeCount_;
++		bool overflowed_;
++};
++
++#endif
+diff --git a/libgambatte/libretro/link_ports.cpp b/libgambatte/libretro/link_ports.cpp
+index cb2a8cb..7f067d5 100644
+--- a/libgambatte/libretro/link_ports.cpp
++++ b/libgambatte/libretro/link_ports.cpp
+@@ -91,7 +91,10 @@ void LinkPorts::advance(bool frameStart)
+ 		w->grant = RETRO_LINK_UNBOUNDED;
+ 		/* Any value but RETRO_LINK_WAKE_NONE asks for reports. */
+ 		w->wake_flags = RETRO_LINK_WAKE_TOPOLOGY;
+-		if (ports_[i]->onBus() && w->safe_tick < earliest)
++		/* A bus is joined or left at a frame edge, and a port hears of it
++		 * when its frame-start advance returns: that one counts every
++		 * port, as any of them may be on a bus by now. */
++		if ((frameStart || ports_[i]->onBus()) && w->safe_tick < earliest)
+ 			earliest = w->safe_tick;
+ 		listed[n++] = i;
+ 	}
+-- 
+2.53.0
+

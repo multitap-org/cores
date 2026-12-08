@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 00:37:31 -0800
+Subject: [PATCH] build: pass -fno-gnu-unique to GCC
+
+A frontend that runs two copies of the core loads two copies of its
+library. GCC marks some C++ symbols STB_GNU_UNIQUE, and glibc binds
+every copy's unique symbols to those of the first copy loaded, so the
+copies would share them. link.T already keeps today's one out of the
+dynamic symbol table; the flag keeps one exported later from being
+shared. Clang emits none, and rejects the flag.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ Makefile.libretro | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Makefile.libretro b/Makefile.libretro
+index 1842538..b7bd88a 100644
+--- a/Makefile.libretro
++++ b/Makefile.libretro
+@@ -68,6 +68,9 @@ ifneq (,$(findstring unix,$(platform)))
+    TARGET := $(TARGET_NAME)_libretro.so
+    fpic := -fPIC
+    SHARED := -shared -Wl,-version-script=$(version_script)
++   ifeq (,$(findstring clang,$(shell $(CXX) --version)))
++      CXXFLAGS += -fno-gnu-unique
++   endif
+    HAVE_NETWORK=1
+    ifneq (,$(findstring Haiku,$(shell uname -s)))
+    LDFLAGS += -lnetwork -lroot
+-- 
+2.53.0
+

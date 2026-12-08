@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Mon, 23 Nov 2026 04:56:33 -0800
+Subject: [PATCH] state: refuse WRAM or SRAM saved at another size
+
+The parser loads as much of a memory block as both sizes hold. WRAM is
+two banks on a Game Boy and eight on a Game Boy Color, and SRAM is as
+large as the cartridge's, so a state whose WRAM or SRAM is not this
+machine's size was saved by another machine or for another game. Only a
+state of exactly this machine's size used to reach the parser; now that
+a shorter one does too, a Game Boy state of a game made for both
+machines loaded into a Game Boy Color session with broken graphics. The
+parser now refuses such a state. VRAM and the other blocks are the same
+size on every machine.
+
+A refused state could also leave the machine changed, since the blocks
+load straight into its memory: a state cut short was refused only after
+the blocks before the cut had loaded. The parser now checks a state
+whole before it loads anything from it.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/statesaver.cpp | 67 +++++++++++++++++++++++++++-------
+ 1 file changed, 54 insertions(+), 13 deletions(-)
+
+diff --git a/libgambatte/src/statesaver.cpp b/libgambatte/src/statesaver.cpp
+index 30d6b2a..4dacaa6 100644
+--- a/libgambatte/src/statesaver.cpp
++++ b/libgambatte/src/statesaver.cpp
+@@ -160,6 +160,7 @@ struct Saver {
+ 	const char *label;
+ 	void (*save)(omemstream &file, const SaveState &state);
+ 	void (*load)(imemstream &file, SaveState &state);
++	bool (*check)(imemstream &file, const SaveState &state);
+ 	unsigned char labelsize;
+ };
+ 
+@@ -291,6 +292,20 @@ static void read(imemstream &file, bool *data, unsigned long sz) {
+ 	file.ignore(size - sz);
+ }
+ 
++static bool skipField(imemstream &file, const SaveState &) {
++	file.ignore(get24(file));
++	return true;
++}
++
++/* The machine sets the size of WRAM and the cartridge that of SRAM, so a
++ * state that saved either at another size is of another machine or game. */
++static bool checkSize(imemstream &file, const unsigned long sz) {
++	const unsigned long size = get24(file);
++
++	file.ignore(size);
++	return size == sz;
++}
++
+ } // anon namespace
+ 
+ namespace gambatte {
+@@ -313,8 +328,9 @@ public:
+ 
+ static void pushSaver(SaverList::list_t &list, const char *label,
+ 		void (*save)(omemstream &file, const SaveState &state),
+-		void (*load)(imemstream &file, SaveState &state), unsigned char labelsize) {
+-	const Saver saver = { label, save, load, labelsize };
++		void (*load)(imemstream &file, SaveState &state),
++		bool (*check)(imemstream &file, const SaveState &state), unsigned char labelsize) {
++	const Saver saver = { label, save, load, check, labelsize };
+ 	list.push_back(saver);
+ }
+ 
+@@ -325,7 +341,7 @@ SaverList::SaverList() {
+ 		static void load(imemstream &file, SaveState &state) { read(file, state.arg); } \
+ 	}; \
+ 	\
+-	pushSaver(list, label, Func::save, Func::load, sizeof label); \
++	pushSaver(list, label, Func::save, Func::load, skipField, sizeof label); \
+ } while (0)
+ 
+ #define ADDPTR(arg) do { \
+@@ -334,7 +350,17 @@ SaverList::SaverList() {
+ 		static void load(imemstream &file, SaveState &state) { read(file, state.arg.ptr, state.arg.size()); } \
+ 	}; \
+ 	\
+-	pushSaver(list, label, Func::save, Func::load, sizeof label); \
++	pushSaver(list, label, Func::save, Func::load, skipField, sizeof label); \
++} while (0)
++
++#define ADDSIZEDPTR(arg) do { \
++	struct Func { \
++		static void save(omemstream &file, const SaveState &state) { write(file, state.arg.get(), state.arg.size()); } \
++		static void load(imemstream &file, SaveState &state) { read(file, state.arg.ptr, state.arg.size()); } \
++		static bool check(imemstream &file, const SaveState &state) { return checkSize(file, state.arg.size()); } \
++	}; \
++	\
++	pushSaver(list, label, Func::save, Func::load, Func::check, sizeof label); \
+ } while (0)
+ 
+ #define ADDARRAY(arg) do { \
+@@ -343,7 +369,7 @@ SaverList::SaverList() {
+ 		static void load(imemstream &file, SaveState &state) { read(file, state.arg, sizeof(state.arg)); } \
+ 	}; \
+ 	\
+-	pushSaver(list, label, Func::save, Func::load, sizeof label); \
++	pushSaver(list, label, Func::save, Func::load, skipField, sizeof label); \
+ } while (0)
+ 	
+ 	{ static const char label[] = { c,c,           NUL }; ADD(cpu.cycleCounter); }
+@@ -360,8 +386,8 @@ SaverList::SaverList() {
+ 	{ static const char label[] = { s,k,i,p,       NUL }; ADD(cpu.skip); }
+ 	{ static const char label[] = { h,a,l,t,       NUL }; ADD(mem.halted); }
+ 	{ static const char label[] = { v,r,a,m,       NUL }; ADDPTR(mem.vram); }
+-	{ static const char label[] = { s,r,a,m,       NUL }; ADDPTR(mem.sram); }
+-	{ static const char label[] = { w,r,a,m,       NUL }; ADDPTR(mem.wram); }
++	{ static const char label[] = { s,r,a,m,       NUL }; ADDSIZEDPTR(mem.sram); }
++	{ static const char label[] = { w,r,a,m,       NUL }; ADDSIZEDPTR(mem.wram); }
+ 	{ static const char label[] = { h,r,a,m,       NUL }; ADDPTR(mem.ioamhram); }
+ 	{ static const char label[] = { l,d,i,v,u,p,   NUL }; ADD(mem.divLastUpdate); }
+ 	{ static const char label[] = { l,t,i,m,a,u,p, NUL }; ADD(mem.timaLastUpdate); }
+@@ -483,6 +509,7 @@ SaverList::SaverList() {
+ 	
+ #undef ADD
+ #undef ADDPTR
++#undef ADDSIZEDPTR
+ #undef ADDARRAY
+ 
+ 	list.resize(list.size());
+@@ -536,7 +563,9 @@ void StateSaver::saveState(const SaveState &state, void *data) {
+ 	}
+ }
+ 
+-bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
++/* Loads the fields of a state, or with load false checks them and writes
++ * nothing. */
++static bool readFields(SaveState &state, const void *data, size_t size, bool load) {
+    /* The bounds-checked imemstream needs the buffer end so it
+     * can stop at it. Previously this constructor only took a
+     * pointer; a malformed savestate could claim a 24-bit chunk
+@@ -552,7 +581,7 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
+ 
+    const SaverList &list = saver_list();
+    const Array<char> labelbuf(list.maxLabelsize());
+-   const Saver labelbufSaver = { labelbuf, 0, 0, list.maxLabelsize() };
++   const Saver labelbufSaver = { labelbuf, 0, 0, 0, list.maxLabelsize() };
+ 
+    SaverList::const_iterator done = list.begin();
+    bool reachedLast = false;
+@@ -572,15 +601,15 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
+       } else
+          ++done;
+ 
+-      (*it->load)(file, state);
++      if (load)
++         (*it->load)(file, state);
++      else if (!(*it->check)(file, state))
++         return false;
+ 
+       if (it + 1 == list.end())
+          reachedLast = true;
+    }
+ 
+-   state.cpu.cycleCounter &= 0x7FFFFFFF;
+-   state.spu.cycleCounter &= 0x7FFFFFFF;
+-
+    /* If the parser tripped its failure latch the data was
+     * malformed; reject the load so the caller doesn't end up
+     * with a half-applied state. Every Gambatte state holds the
+@@ -588,6 +617,18 @@ bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
+    return !file.fail() && reachedLast;
+ }
+ 
++bool StateSaver::loadState(SaveState &state, const void *data, size_t size) {
++   /* The blocks load straight into the machine's memory, so a state is
++    * checked whole first: one refused leaves the machine as it was. */
++   if (!readFields(state, data, size, false) || !readFields(state, data, size, true))
++      return false;
++
++   state.cpu.cycleCounter &= 0x7FFFFFFF;
++   state.spu.cycleCounter &= 0x7FFFFFFF;
++
++   return true;
++}
++
+ size_t StateSaver::stateSize(const SaveState &state) {
+    omemstream file(0);
+ 
+-- 
+2.53.0
+

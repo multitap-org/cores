@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Tue, 8 Dec 2026 06:55:39 -0500
+Subject: [PATCH] libretro: follow the clocking end's verdict on each link
+ cable transfer
+
+Whether a transfer took place was decided twice, from moments a horizon
+apart: the clocking end took the peer's byte if the last state it heard
+said armed, and the peer shifted the clock in if it was armed when the
+clock landed. A peer that armed just before the clock, or disarmed
+after its armed state went out, made the two disagree, and one machine
+stayed a byte ahead of the other for good.
+
+The clocking end now decides once and says so in LS_CLOCK's spare
+bytes, in the layout mGBA Link's and SameBoy Link's "gb-sio" drivers
+use: byte 3 bit 2 VERDICT, bit 3 TOOK, byte 4 the byte taken, bytes 5-7
+a 24-bit count of the transfers that took place. The peer shifts the
+transfer in at the clock's stamp exactly when TOOK, never otherwise. A
+count out of step, or a TOOK reaching a machine that is not armed, is
+logged as "Link cable: desync at transfer N". The count starts again
+when the cable changes. A clock without a verdict keeps the old rule.
+
+The verdict fields are in the link's state record, so the link state
+block goes to version 2.
+---
+Multitap's addition for the gambatte-link core (multitap-org/cores), on top of
+libretro/gambatte-libretro pull request #292.
+
+ libgambatte/libretro/libretro.cpp    |   2 +-
+ libgambatte/libretro/link_serial.cpp | 102 ++++++++++++++++++++++++---
+ libgambatte/libretro/link_serial.h   |  35 ++++++++-
+ 3 files changed, 128 insertions(+), 11 deletions(-)
+
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 51bfe19..624af53 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -2071,7 +2071,7 @@ static INLINE void invalidate_serialize_size(void)
+  *    the picture shown | the picture being drawn
+  *
+  * each picture VIDEO_HEIGHT rows of GB_SCREEN_WIDTH pixels. */
+-#define LINK_STATE_VERSION     1
++#define LINK_STATE_VERSION     2
+ #define LINK_STATE_HEADER_SIZE 12
+ #define LINK_STATE_CC          1
+ #define LINK_STATE_BLIPPER     2
+diff --git a/libgambatte/libretro/link_serial.cpp b/libgambatte/libretro/link_serial.cpp
+index 3464bdf..f05e0d2 100644
+--- a/libgambatte/libretro/link_serial.cpp
++++ b/libgambatte/libretro/link_serial.cpp
+@@ -49,9 +49,15 @@ enum
+ enum
+ {
+ 	LS_FLAG_ARMED = 1,
+-	LS_FLAG_FAST = 2
++	LS_FLAG_FAST = 2,
++	/* LS_CLOCK only: the clock carries the clocker's verdict (see
++	 * link_serial.h), and the verdict is that the peer's byte was taken. */
++	LS_FLAG_VERDICT = 4,
++	LS_FLAG_TOOK = 8
+ };
+ 
++#define LS_NUMBER_MASK 0xFFFFFFu
++
+ #define LS_MSG_SIZE 8
+ 
+ LinkSerial::LinkSerial()
+@@ -75,6 +81,9 @@ LinkSerial::LinkSerial()
+ 	, clockAt_(0)
+ 	, clockSb_(0xFF)
+ 	, clockFast_(false)
++	, clockVerdict_(false)
++	, transferNumber_(0)
++	, numberSynced_(false)
+ 	, pendingCount_(0)
+ {
+ 	memset(pending_, 0, sizeof(pending_));
+@@ -149,7 +158,8 @@ void LinkSerial::settle()
+ 	}
+ }
+ 
+-void LinkSerial::wire(uint64_t tick, unsigned char type, unsigned char sb, unsigned char flags)
++void LinkSerial::wire(uint64_t tick, unsigned char type, unsigned char sb, unsigned char flags,
++                      unsigned char taken, uint32_t number)
+ {
+ 	unsigned char msg[LS_MSG_SIZE];
+ 
+@@ -158,9 +168,18 @@ void LinkSerial::wire(uint64_t tick, unsigned char type, unsigned char sb, unsig
+ 	msg[1] = (unsigned char)busIndex();
+ 	msg[2] = sb;
+ 	msg[3] = flags;
++	msg[4] = taken;
++	msg[5] = (unsigned char)(number & 0xFF);
++	msg[6] = (unsigned char)((number >> 8) & 0xFF);
++	msg[7] = (unsigned char)((number >> 16) & 0xFF);
+ 	broadcast(tick, msg, sizeof(msg));
+ }
+ 
++void LinkSerial::desync(uint32_t number) const
++{
++	gambatte_log(RETRO_LOG_WARN, "Link cable: desync at transfer %u\n", (unsigned)number);
++}
++
+ void LinkSerial::publish(unsigned char sb, unsigned char sc)
+ {
+ 	unsigned char flags = 0;
+@@ -207,7 +226,7 @@ void LinkSerial::publish(unsigned char sb, unsigned char sc)
+ 	 * register this one settled a horizon ago -- which is exactly the delay a
+ 	 * cable's own length would not give you, and is the price of letting two
+ 	 * machines run without asking each other's permission every cycle. */
+-	wire(now() + horizon_, LS_STATE, out, flags);
++	wire(now() + horizon_, LS_STATE, out, flags, 0, 0);
+ }
+ 
+ void LinkSerial::queue(const Pending &msg)
+@@ -241,16 +260,38 @@ void LinkSerial::apply(const Pending &msg)
+ 		break;
+ 	case LS_CLOCK:
+ 		clocked(msg.tick);
+-		clockReady_ = true;
+ 		clockAt_ = msg.tick;
+ 		clockSb_ = msg.sb;
+ 		clockFast_ = (msg.flags & LS_FLAG_FAST) != 0;
++		if (msg.flags & LS_FLAG_VERDICT)
++			followVerdict(msg);
++		else
++		{
++			clockReady_ = true;
++			clockVerdict_ = false;
++		}
+ 		break;
+ 	default:
+ 		break;
+ 	}
+ }
+ 
++/* The clocker's verdict on a transfer: the count is checked against this
++ * machine's, and the transfer is to be shifted in at the stamp exactly when
++ * the clocker took this machine's byte, never otherwise. */
++void LinkSerial::followVerdict(const Pending &msg)
++{
++	bool took = (msg.flags & LS_FLAG_TOOK) != 0;
++	uint32_t expected = took ? ((transferNumber_ + 1) & LS_NUMBER_MASK) : transferNumber_;
++
++	if (numberSynced_ && msg.number != expected)
++		desync(msg.number);
++	transferNumber_ = msg.number;
++	numberSynced_ = true;
++	clockReady_ = took;
++	clockVerdict_ = true;
++}
++
+ void LinkSerial::applyDue()
+ {
+ 	while (pendingCount_ > 0 && pending_[0].tick <= now())
+@@ -275,6 +316,7 @@ void LinkSerial::received(uint64_t tick, unsigned from, const unsigned char *dat
+ 	msg.type = data[0];
+ 	msg.sb = data[2];
+ 	msg.flags = data[3];
++	msg.number = (uint32_t)data[5] | ((uint32_t)data[6] << 8) | ((uint32_t)data[7] << 16);
+ 	queue(msg);
+ }
+ 
+@@ -315,6 +357,10 @@ void LinkSerial::membership()
+ 	published_ = false;
+ 	clockReady_ = false;
+ 	pendingCount_ = 0;
++
++	/* A new cable: its transfers are counted afresh. */
++	transferNumber_ = 0;
++	numberSynced_ = false;
+ }
+ 
+ void LinkSerial::ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request)
+@@ -387,6 +433,9 @@ void LinkSerial::saveState(LinkStateOut &out) const
+ 	out.u64(clockAt_);
+ 	out.u8(clockSb_);
+ 	out.u8(clockFast_);
++	out.u8(clockVerdict_);
++	out.u32(transferNumber_);
++	out.u8(numberSynced_);
+ 	out.u8(pendingCount_);
+ 	for (i = 0; i < PENDING_MAX; i++)
+ 	{
+@@ -396,9 +445,10 @@ void LinkSerial::saveState(LinkStateOut &out) const
+ 			out.u8(pending_[i].type);
+ 			out.u8(pending_[i].sb);
+ 			out.u8(pending_[i].flags);
++			out.u32(pending_[i].number);
+ 		}
+ 		else
+-			out.zeros(8 + 3);
++			out.zeros(8 + 3 + 4);
+ 	}
+ }
+ 
+@@ -421,6 +471,9 @@ void LinkSerial::loadState(LinkStateIn &in)
+ 	clockAt_ = in.u64();
+ 	clockSb_ = in.u8();
+ 	clockFast_ = in.u8() != 0;
++	clockVerdict_ = in.u8() != 0;
++	transferNumber_ = in.u32();
++	numberSynced_ = in.u8() != 0;
+ 	pendingCount_ = in.u8();
+ 	if (pendingCount_ > PENDING_MAX)
+ 		pendingCount_ = PENDING_MAX;
+@@ -430,6 +483,7 @@ void LinkSerial::loadState(LinkStateIn &in)
+ 		pending_[i].type = in.u8();
+ 		pending_[i].sb = in.u8();
+ 		pending_[i].flags = in.u8();
++		pending_[i].number = in.u32();
+ 	}
+ }
+ 
+@@ -442,6 +496,7 @@ void LinkSerial::forget()
+ 	peerSb_ = 0xFF;
+ 	peerArmed_ = false;
+ 	clockReady_ = false;
++	clockVerdict_ = false;
+ 	pendingCount_ = 0;
+ }
+ 
+@@ -457,6 +512,18 @@ void LinkSerial::tick(unsigned long cc, bool doubleSpeed, unsigned char sb, unsi
+ 	atStart_ = false;
+ 	doubleSpeed_ = doubleSpeed;
+ 	note(cc, doubleSpeed);
++
++	/* A clock whose verdict took this machine's byte starts its transfer in
++	 * this chunk's first check, which the machine makes only while armed
++	 * on the external clock. Not armed now, at the stamp: the two ends
++	 * disagree, and the transfer is dropped rather than shifted in later,
++	 * into whatever the game arms next. */
++	if (checkable_ && clockReady_ && clockVerdict_ && now() >= clockAt_
++			&& ((sc & 0x81) != 0x80 || busy_))
++	{
++		clockReady_ = false;
++		desync(transferNumber_);
++	}
+ 	publish(sb, sc);
+ }
+ 
+@@ -482,8 +549,9 @@ bool LinkSerial::check(unsigned char out, unsigned char &in, bool &fastCgb)
+ 	 * line, so this machine took no part in that transfer and must not take part
+ 	 * in it later either: leaving it standing would hand the byte to whatever
+ 	 * the game arms NEXT, one transfer out of step, and a link protocol that
+-	 * slips a byte never recovers. */
+-	if (now() > clockAt_ + transferTicks(clockFast_))
++	 * slips a byte never recovers. A clock with a verdict is past this: the
++	 * check comes at its stamp, or tick() has dropped it. */
++	if (!clockVerdict_ && now() > clockAt_ + transferTicks(clockFast_))
+ 		return false;
+ 
+ 	in = clockSb_;
+@@ -508,6 +576,22 @@ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ 	fastSeen_ = fastCgb;
+ 	clocked(now());
+ 
++	/* The verdict, decided here once and sent with the clock: whether the
++	 * peer counts as armed, and the byte taken from it. The peer follows it
++	 * rather than deciding for itself a horizon later. A byte taken is
++	 * consumed: the peer says it is armed again once it re-arms. */
++	bool took = peerArmed_;
++	unsigned char taken = took ? peerSb_ : 0xFF;
++	unsigned char flags = LS_FLAG_VERDICT | (took ? LS_FLAG_TOOK : 0)
++		| (fastCgb ? LS_FLAG_FAST : 0);
++
++	if (took)
++	{
++		transferNumber_ = (transferNumber_ + 1) & LS_NUMBER_MASK;
++		peerArmed_ = false;
++	}
++	numberSynced_ = true;
++
+ 	/* Announced a horizon out, not at this instant. The peer may have run as far
+ 	 * as this machine's published horizon and no further, so a transfer stamped
+ 	 * there is one it is guaranteed not to have passed -- which is the whole
+@@ -520,7 +604,7 @@ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ 	 * horizon, and the peer re-arms that much later too: the next byte finds
+ 	 * it armed only if the game leaves the idle horizon and an interrupt
+ 	 * between the two. */
+-	wire(now() + horizon_, LS_CLOCK, data, fastCgb ? LS_FLAG_FAST : 0);
++	wire(now() + horizon_, LS_CLOCK, data, flags, taken, transferNumber_);
+ 
+ 	busy_ = true;
+ 	busyUntil_ = now() + transferTicks(fastCgb);
+@@ -530,5 +614,5 @@ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ 	/* What the other end had in its register. An unarmed peer reads back as the
+ 	 * 0xFF of an open line, which is what a Game Boy clocking a cable with
+ 	 * nothing listening on it gets, and what the game is written to expect. */
+-	return peerArmed_ ? peerSb_ : 0xFF;
++	return taken;
+ }
+diff --git a/libgambatte/libretro/link_serial.h b/libgambatte/libretro/link_serial.h
+index 56eed16..3036f90 100644
+--- a/libgambatte/libretro/link_serial.h
++++ b/libgambatte/libretro/link_serial.h
+@@ -45,6 +45,24 @@
+  * interrupt fires -- each end decides for itself out of what it already knows,
+  * exactly as the hardware does.
+  *
++ * ONE VERDICT PER TRANSFER. Whether a transfer took place is decided once, by
++ * the clocking end, out of the last state it heard: the peer was armed and its
++ * byte was taken, or it was not and the clocker read 0xFF. That verdict rides
++ * in LS_CLOCK's spare bytes with a count of the transfers that took place, and
++ * the peer follows it at the clock's stamp instead of asking whether it is
++ * armed itself. Asked separately, the two ends answer from moments a horizon
++ * apart and can disagree, which leaves one machine a byte ahead for good. The
++ * layout is the one mGBA Link's and SameBoy Link's "gb-sio" drivers use:
++ *
++ *    byte 3 bit 2  VERDICT, the clock carries one
++ *    byte 3 bit 3  TOOK, the clocker counted the peer as armed
++ *    byte 4        the byte taken from the peer (0xFF if none)
++ *    bytes 5-7     transfers that took place, little-endian, 24 bits
++ *
++ * A clock without a verdict, from a driver that sends none, is still taken if
++ * the machine is armed within a transfer's length of its stamp. A count out of
++ * step is logged as "Link cable: desync at transfer N".
++ *
+  * WHAT DOES NOT. The four-player adapter, the Super Game Boy's link and the
+  * Game Boy Printer are not carried: gambatte emulates none of them, and a bus
+  * that quietly joined three Game Boys would produce transfers no real cable
+@@ -101,6 +119,7 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 			unsigned char type;
+ 			unsigned char sb;
+ 			unsigned char flags;
++			uint32_t number;
+ 		};
+ 
+ 		enum { PENDING_MAX = 16 };
+@@ -113,7 +132,10 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 		uint64_t transferTicks(bool fastCgb) const;
+ 		void clocked(uint64_t tick);
+ 		bool inUse() const;
+-		void wire(uint64_t tick, unsigned char type, unsigned char sb, unsigned char flags);
++		void wire(uint64_t tick, unsigned char type, unsigned char sb, unsigned char flags,
++		          unsigned char taken, uint32_t number);
++		void followVerdict(const Pending &msg);
++		void desync(uint32_t number) const;
+ 
+ 		/* Whether the machine was in double speed at the last reading of its
+ 		 * cycle counter. */
+@@ -167,6 +189,17 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 		unsigned char clockSb_;
+ 		bool clockFast_;
+ 
++		/* Whether that clock came with a verdict. With one, clockReady_ is
++		 * set only if the clocker took this machine's byte, and the transfer
++		 * starts at the stamp whatever the machine thinks of it then. */
++		bool clockVerdict_;
++
++		/* Transfers that took place on this cable, as the last verdict sent
++		 * or followed counted them, and whether there has been one since the
++		 * cable last changed. */
++		uint32_t transferNumber_;
++		bool numberSynced_;
++
+ 		Pending pending_[PENDING_MAX];
+ 		unsigned pendingCount_;
+ };
+-- 
+2.53.0
+

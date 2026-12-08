@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sun, 22 Nov 2026 22:28:03 -0800
+Subject: [PATCH] serial: put updateSerial's first statement back on its own
+ line
+
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/gambatte-memory.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/libgambatte/src/gambatte-memory.cpp b/libgambatte/src/gambatte-memory.cpp
+index 4edfe6f..c3ed138 100644
+--- a/libgambatte/src/gambatte-memory.cpp
++++ b/libgambatte/src/gambatte-memory.cpp
+@@ -239,7 +239,8 @@ static unsigned char shiftInSerial(unsigned sb, unsigned in, int from, int to) {
+ }
+ #endif
+ 
+-void Memory::updateSerial(unsigned long const cc) {	if (intreq_.eventTime(intevent_serial) != disabled_time) {
++void Memory::updateSerial(unsigned long const cc) {
++	if (intreq_.eventTime(intevent_serial) != disabled_time) {
+ 		if (intreq_.eventTime(intevent_serial) <= cc) {
+ #ifdef HAVE_NETWORK
+ 			bool fire = ((ioamhram_[0x102] & 0x80) == 0x80);
+-- 
+2.53.0
+

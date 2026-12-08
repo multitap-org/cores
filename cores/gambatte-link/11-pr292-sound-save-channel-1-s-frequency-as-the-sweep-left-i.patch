@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 17:02:32 -0800
+Subject: [PATCH] sound: save channel 1's frequency as the sweep left it
+
+A load rebuilds channel 1's period from the saved NR14 and the duty
+unit's low frequency byte. The sweep changes the frequency with no write
+to NR14, so after a sweep step that carried into the top three bits a
+loaded machine played the channel at the frequency last written, not the
+one sounding, until the next write to NR13 or NR14.
+
+The saved NR14 takes its frequency bits from the duty unit, where the
+low byte already comes from.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/sound/channel1.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/libgambatte/src/sound/channel1.cpp b/libgambatte/src/sound/channel1.cpp
+index f0970b2..53c1b2e 100644
+--- a/libgambatte/src/sound/channel1.cpp
++++ b/libgambatte/src/sound/channel1.cpp
+@@ -196,8 +196,11 @@ void Channel1::saveState(SaveState &state) {
+ 	envelopeUnit_.saveState(state.spu.ch1.env);
+ 	lengthCounter_.saveState(state.spu.ch1.lcounter);
+ 
++	// The sweep moves the frequency with no write to NR14, and a load
++	// rebuilds the period from this and the duty unit's nr3: the top bits
++	// are the frequency's, as nr3 is.
+ 	state.spu.cycleCounter = cycleCounter_;
+-	state.spu.ch1.nr4 = nr4_;
++	state.spu.ch1.nr4 = (nr4_ & ~7u) | (dutyUnit_.freq() >> 8);
+ 	state.spu.ch1.master = master_;
+ }
+ 
+-- 
+2.53.0
+

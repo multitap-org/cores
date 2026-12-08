@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 17:02:31 -0800
+Subject: [PATCH] state: give a starting machine no blit event to restore
+
+The blit event's time and the blank-LCD flag are loaded from a state
+when it holds them, and the state a machine starts or resets from is a
+plain local that set neither: both were read off the stack. A machine
+then started with whatever blit time was there and saved it, so two runs
+of one game saved different states from the first frame on.
+
+Set the value that says the state holds no blit time before the load, as
+GB::loadState does for a state from a file, so a starting machine works
+the event out as it did before the two were saved.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/gambatte.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libgambatte/src/gambatte.cpp b/libgambatte/src/gambatte.cpp
+index d4b3216..fc16af7 100644
+--- a/libgambatte/src/gambatte.cpp
++++ b/libgambatte/src/gambatte.cpp
+@@ -59,6 +59,11 @@ void GB::Priv::full_init(bool const clearSram) {
+    
+    cpu.setStatePtrs(state);
+    setInitState(state, cpu.isCgb(), gbaCgbMode, cpu.mem_.calendarClock().now(), clearSram);
++
++   /* A machine that starts has no blit event to restore: loadState works
++    * one out, as for a state from before the event was saved. */
++   state.mem.blitTime = disabled_time;
++   state.mem.blanklcd = false;
+    
+    cpu.mem_.bootloader.reset();
+    cpu.mem_.bootloader.set_address_space_start((void*)cpu.rombank0_ptr());
+-- 
+2.53.0
+

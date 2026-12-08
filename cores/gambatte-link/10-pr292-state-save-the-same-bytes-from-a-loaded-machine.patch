@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 17:02:32 -0800
+Subject: [PATCH] state: save the same bytes from a loaded machine
+
+A machine continued from a state saved different bytes than the machine
+that had made the state, with the same picture and sound, in three
+fields nothing was reading:
+
+- The PPU saves ten sprites' attributes and pixel words and the next
+  sprite on every save, but loaded only as many as the current line has,
+  and the next sprite only where the visible lines are drawn. All ten
+  are loaded now, and the next sprite as saved wherever mode 3 is not
+  under way, where a line sets it before reading it.
+- The sprite being fetched is only read during a fetch. Between fetches
+  it was the last one the PPU stepped through, and whether a fetch is
+  stepped through or done inside the tile loop depends on how far each
+  update ran the PPU, which a load changes. It is saved as 0xFF outside
+  a fetch, the value a new machine has.
+- With no mode 0 interrupt scheduled, the time to the next one was the
+  disabled time less however far the PPU had been run. It is saved as 0
+  then; a load reads the field only when the interrupt is enabled.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/video.cpp     |  5 ++++-
+ libgambatte/src/video/ppu.cpp | 27 ++++++++++++++++++++++++---
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/libgambatte/src/video.cpp b/libgambatte/src/video.cpp
+index 012d8d1..32fdd04 100644
+--- a/libgambatte/src/video.cpp
++++ b/libgambatte/src/video.cpp
+@@ -82,7 +82,10 @@ void LCD::setStatePtrs(SaveState &state)
+ void LCD::saveState(SaveState &state) const
+ {
+    state.mem.hdmaTransfer = hdmaIsEnabled();
+-   state.ppu.nextM0Irq = eventTimes_(MODE0_IRQ) - ppu_.now();
++   /* With no mode 0 interrupt scheduled nothing loads this field, and the
++    * difference would save how far the PPU happens to have been run. */
++   state.ppu.nextM0Irq = eventTimes_(MODE0_IRQ) != disabled_time
++                       ? eventTimes_(MODE0_IRQ) - ppu_.now() : 0;
+    state.ppu.pendingLcdstatIrq = eventTimes_(ONESHOT_LCDSTATIRQ) != disabled_time;
+    
+    if (isCgb())
+diff --git a/libgambatte/src/video/ppu.cpp b/libgambatte/src/video/ppu.cpp
+index ff5c246..9a1dcba 100644
+--- a/libgambatte/src/video/ppu.cpp
++++ b/libgambatte/src/video/ppu.cpp
+@@ -1493,6 +1493,12 @@ PPUPriv::PPUPriv(NextM0Time &nextM0Time, unsigned char const *const oamram, unsi
+ 	std::memset(bgPaletteExpanded, 0, sizeof bgPaletteExpanded);
+ }
+ 
++static bool isLoadSprites(PPUState const *const state) {
++	return state == &M3Loop::LoadSprites::f0_ || state == &M3Loop::LoadSprites::f1_
++	    || state == &M3Loop::LoadSprites::f2_ || state == &M3Loop::LoadSprites::f3_
++	    || state == &M3Loop::LoadSprites::f4_ || state == &M3Loop::LoadSprites::f5_;
++}
++
+ static void saveSpriteList(PPUPriv const &p, SaveState &ss) {
+ 	for (unsigned i = 0; i < 10; ++i) {
+ 		ss.ppu.spAttribList[i] = p.spriteList[i].attrib;
+@@ -1500,8 +1506,12 @@ static void saveSpriteList(PPUPriv const &p, SaveState &ss) {
+ 		ss.ppu.spByte1List[i] = p.spwordList[i] >> 8;
+ 	}
+ 
++	// Only a sprite fetch reads which sprite is being fetched. Between
++	// fetches it is the last one stepped through, and whether a fetch is
++	// stepped through or done within the tile loop depends on how far each
++	// update ran the PPU, not on the machine: 0xFF then, as before the first.
+ 	ss.ppu.nextSprite    = p.nextSprite;
+-	ss.ppu.currentSprite = p.currentSprite;
++	ss.ppu.currentSprite = isLoadSprites(p.nextCallPtr) ? p.currentSprite : 0xFF;
+ }
+ 
+ void PPU::saveState(SaveState &ss) const {
+@@ -1591,6 +1601,13 @@ static long cyclesUntilM0Upperbound(PPUPriv const &p) {
+ }
+ 
+ static void loadSpriteList(PPUPriv &p, SaveState const &ss) {
++	// All ten, the ones this line does not use too: what a state saves, a
++	// machine loaded from it saves again.
++	for (unsigned i = 0; i < 10; ++i) {
++		p.spriteList[i].attrib = ss.ppu.spAttribList[i] & 0xFF;
++		p.spwordList[i] = (ss.ppu.spByte1List[i] * 0x100 + ss.ppu.spByte0List[i]) & 0xFFFF;
++	}
++
+ 	if (ss.ppu.videoCycles < 144 * 456UL && ss.ppu.xpos < 168) {
+ 		unsigned const ly = ss.ppu.videoCycles / 456;
+ 		unsigned const numSprites = p.spriteMapper.numSprites(ly);
+@@ -1604,8 +1621,6 @@ static void loadSpriteList(PPUPriv &p, SaveState const &ss) {
+ 			p.spriteList[i].spx    = spx;
+ 			p.spriteList[i].line   = ly + 16u - spy;
+ 			p.spriteList[i].oampos = pos * 2;
+-			p.spriteList[i].attrib = ss.ppu.spAttribList[i] & 0xFF;
+-			p.spwordList[i] = (ss.ppu.spByte1List[i] * 0x100 + ss.ppu.spByte0List[i]) & 0xFFFF;
+ 		}
+ 
+ 		p.spriteList[numSprites].spx = 0xFF;
+@@ -1686,6 +1701,12 @@ void PPU::loadState(SaveState const &ss, unsigned char const *const oamram) {
+ 		p_.cycles = vcycs - 70224;
+ 		p_.nextCallPtr = &M2_Ly0::f0_;
+ 	}
++
++	// Outside mode 3 nothing reads the next sprite before a line sets it.
++	// There it is taken as saved rather than bounded by this line's sprites,
++	// for the same reason as the ten above.
++	if (p_.nextCallPtr != m3loopState)
++		p_.nextSprite = ss.ppu.nextSprite;
+ }
+ 
+ void PPU::reset(unsigned char const *oamram, unsigned char const *vram, bool cgb) {
+-- 
+2.53.0
+

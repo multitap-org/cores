@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan McClelland <rymcclel@gmail.com>
+Date: Fri, 21 Aug 2026 23:35:50 -0700
+Subject: [PATCH] fix(state): save the same bytes for every cartridge, and endx
+ whole
+
+ppu.endx was rebuilt on load from its low three bits plus xpos, which is
+exact only while endx lies in (xpos, xpos + 8]. saveState writes the whole
+byte, so a state holding xpos = 168 with endx = 8 came back as endx = 168.
+
+Cartridge::saveState delegated straight to the MBC, and only the MBC1
+family writes rambankMode. SaveState is a plain local with no default
+initialiser, so every other cart serialised a stack byte: the same machine
+state saved twice produced two different blobs.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/mem/cartridge.cpp | 5 +++++
+ libgambatte/src/video/ppu.cpp     | 6 ++++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/libgambatte/src/mem/cartridge.cpp b/libgambatte/src/mem/cartridge.cpp
+index 16a3976..6dc17bf 100644
+--- a/libgambatte/src/mem/cartridge.cpp
++++ b/libgambatte/src/mem/cartridge.cpp
+@@ -747,6 +747,11 @@ namespace gambatte
+ 
+    void Cartridge::saveState(SaveState &state) const
+    {
++      /* Only the MBC1 family writes rambankMode, and SaveState is a plain
++       * local with no default initialiser, so every other cart serialised
++       * whatever was on the stack: the same machine state saved twice
++       * produced two different blobs. */
++      state.mem.rambankMode = false;
+       mbc->saveState(state.mem);
+       rtc_.saveState(state);
+       huc3_.saveState(state);
+diff --git a/libgambatte/src/video/ppu.cpp b/libgambatte/src/video/ppu.cpp
+index 9144954..ff5c246 100644
+--- a/libgambatte/src/video/ppu.cpp
++++ b/libgambatte/src/video/ppu.cpp
+@@ -1643,8 +1643,10 @@ void PPU::loadState(SaveState const &ss, unsigned char const *const oamram) {
+ 	p_.wx = ss.mem.ioamhram.get()[0x14B];
+    p_.dmgMode = (ss.mem.ioamhram.get()[0x14C] == 0x04);
+ 	p_.xpos = std::min<int>(ss.ppu.xpos, 168);
+-	p_.endx = (p_.xpos & ~7) + (ss.ppu.endx & 7);
+-	p_.endx = std::min(p_.endx <= p_.xpos ? p_.endx + 8 : p_.endx, 168);
++	// endx was rebuilt from its low three bits plus xpos, which is exact only
++	// while endx is in (xpos, xpos + 8]. saveState writes the whole byte, so
++	// take it: a state holding xpos = 168 with endx = 8 came back as endx = 168.
++	p_.endx = std::min<int>(ss.ppu.endx, 168);
+ 	p_.reg0 = ss.ppu.reg0 & 0xFF;
+ 	p_.reg1 = ss.ppu.reg1 & 0xFF;
+ 	p_.tileword = ss.ppu.tileword & 0xFFFF;
+-- 
+2.53.0
+

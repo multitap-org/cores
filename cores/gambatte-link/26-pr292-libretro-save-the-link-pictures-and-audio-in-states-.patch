@@ -1,0 +1,1099 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Sat, 21 Nov 2026 19:02:57 -0800
+Subject: [PATCH] libretro: save the link, pictures and audio in states while
+ linked
+
+While a link port is attached, retro_serialize appends a block to the
+machine's state and retro_unserialize puts it back:
+
+- the link clock: the frame-start tick and the samples the machine ran
+  past it;
+- each port's record: its clock, its promise and last stamp, and what
+  the driver holds, which is the cable's transfer and the peer's
+  latched register, the infrared port's LED and edge delay, and the
+  messages received and not yet due;
+- the resampler's state, through new save and load functions in
+  blipper.c and cc_resampler.c;
+- both pictures, the one shown and the one being drawn.
+
+A frame while linked is a fixed span of emulated time, so a frame edge
+falls in the middle of a picture, and the resampler restarted on every
+load: without the last two a machine continued from a state could not
+give the picture and sound of the one that saved it.
+
+The membership is not saved: retro_unserialize reads it from the bus
+as it stands, so a state loaded after a cable was pulled or plugged in
+since the save leaves no port believing in a peer that is gone, or
+deaf to one that came. A state saved at the frame edge of a cable
+change loads with the new count, and the report of the change that
+follows finds the count unchanged, so the cable, like the infrared
+port, forgets the other end on every report of a change.
+
+A load with the block resets no driver, picture or resampler. A state
+taken with no port attached is still accepted while one is: the link
+keeps its ticks and forgets what its peers sent, the pictures go black
+and the resampler starts again. With no port attached nothing is
+appended.
+
+Co-authored-by: Ryan McClelland <rymcclel@gmail.com>
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/libretro/blipper.c          |  56 ++++++++
+ libgambatte/libretro/blipper.h          |  12 ++
+ libgambatte/libretro/cc_resampler.c     |  78 ++++++++++
+ libgambatte/libretro/cc_resampler.h     |   7 +
+ libgambatte/libretro/libretro.cpp       | 184 +++++++++++++++++++++++-
+ libgambatte/libretro/link_infrared.cpp  |  71 ++++++++-
+ libgambatte/libretro/link_infrared.h    |   5 +-
+ libgambatte/libretro/link_port_base.cpp |  31 +++-
+ libgambatte/libretro/link_port_base.h   |   9 +-
+ libgambatte/libretro/link_ports.cpp     |  88 +++++++++++-
+ libgambatte/libretro/link_ports.h       |  95 ++++++++++++
+ libgambatte/libretro/link_serial.cpp    | 122 +++++++++++++---
+ libgambatte/libretro/link_serial.h      |   5 +-
+ 13 files changed, 728 insertions(+), 35 deletions(-)
+
+diff --git a/libgambatte/libretro/blipper.c b/libgambatte/libretro/blipper.c
+index 3f5eb67..3d0befe 100644
+--- a/libgambatte/libretro/blipper.c
++++ b/libgambatte/libretro/blipper.c
+@@ -243,3 +243,59 @@ void blipper_read(blipper_t *blip, blipper_sample_t *output, unsigned samples,
+ 
+    blip->integrator = sum;
+ }
++
++static uint8_t *blipper_put32(uint8_t *out, uint32_t value)
++{
++   out[0] = (uint8_t)value;
++   out[1] = (uint8_t)(value >> 8);
++   out[2] = (uint8_t)(value >> 16);
++   out[3] = (uint8_t)(value >> 24);
++   return out + 4;
++}
++
++static uint32_t blipper_get32(const uint8_t **in)
++{
++   const uint8_t *p = *in;
++
++   *in += 4;
++   return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
++        | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++size_t blipper_state_size(unsigned taps, unsigned buffer_samples)
++{
++   return 4 * (4 + (size_t)buffer_samples + taps);
++}
++
++void blipper_save_state(const blipper_t *blip, uint8_t *out)
++{
++   unsigned i;
++
++   out = blipper_put32(out, blip->phase);
++   out = blipper_put32(out, blip->output_avail);
++   out = blipper_put32(out, (uint32_t)blip->integrator);
++   out = blipper_put32(out, (uint32_t)blip->last_sample);
++   for (i = 0; i < blip->output_buffer_samples; i++)
++      out = blipper_put32(out, (uint32_t)blip->output_buffer[i]);
++}
++
++void blipper_load_state(blipper_t *blip, const uint8_t *in)
++{
++   unsigned i;
++
++   blip->phase        = blipper_get32(&in);
++   blip->output_avail = blipper_get32(&in);
++   blip->integrator   = (blipper_long_sample_t)blipper_get32(&in);
++   blip->last_sample  = (blipper_sample_t)blipper_get32(&in);
++   for (i = 0; i < blip->output_buffer_samples; i++)
++      blip->output_buffer[i] = (blipper_long_sample_t)blipper_get32(&in);
++
++   /* Not a state this blipper saved: start clean rather than read past
++    * the buffer. */
++   if (blip->output_avail > blip->output_buffer_samples - blip->taps ||
++       blip->output_avail != ((blip->phase + blip->phases - 1) >> blip->phases_log2))
++   {
++      blip->output_avail = blip->output_buffer_samples - blip->taps;
++      blipper_reset(blip);
++   }
++}
+diff --git a/libgambatte/libretro/blipper.h b/libgambatte/libretro/blipper.h
+index 0d2b7ac..4eccd63 100644
+--- a/libgambatte/libretro/blipper.h
++++ b/libgambatte/libretro/blipper.h
+@@ -44,6 +44,7 @@
+ extern "C" {
+ #endif
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ typedef struct blipper blipper_t;
+@@ -130,6 +131,17 @@ unsigned blipper_read_avail(blipper_t *blip);
+ void blipper_read(blipper_t *blip, blipper_sample_t *output, unsigned samples,
+       unsigned stride);
+ 
++/* The state of a blipper, for a save state: the samples not yet read, the
++ * phase, the integrator and the last input sample, little-endian.
++ * blipper_state_size() is its size for a blipper made with these taps and
++ * buffer_samples; it holds the same bytes whatever was read or reset
++ * before. blipper_load_state() takes a state saved by a blipper made with
++ * the same parameters.
++ */
++size_t blipper_state_size(unsigned taps, unsigned buffer_samples);
++void blipper_save_state(const blipper_t *blip, uint8_t *out);
++void blipper_load_state(blipper_t *blip, const uint8_t *in);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libgambatte/libretro/cc_resampler.c b/libgambatte/libretro/cc_resampler.c
+index f3ce92c..5135835 100644
+--- a/libgambatte/libretro/cc_resampler.c
++++ b/libgambatte/libretro/cc_resampler.c
+@@ -19,6 +19,24 @@
+  * because cc_resampler.c is compiled exactly once. */
+ unsigned int CC_accumulated_samples = 0;
+ 
++static uint8_t *CC_put32(uint8_t *out, uint32_t value)
++{
++   out[0] = (uint8_t)value;
++   out[1] = (uint8_t)(value >> 8);
++   out[2] = (uint8_t)(value >> 16);
++   out[3] = (uint8_t)(value >> 24);
++   return out + 4;
++}
++
++static uint32_t CC_get32(const uint8_t **in)
++{
++   const uint8_t *p = *in;
++
++   *in += 4;
++   return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
++        | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
+ #ifdef _MIPS_ARCH_ALLEGREX
+ void CC_init(void)
+ {
+@@ -122,6 +140,26 @@ void CC_renderaudio(audio_frame_t* sound_buf, unsigned samples)
+    if (write_pos > 0)
+       audio_out_buffer_write((int16_t*)out_buf, write_pos);
+ }
++
++/* The sums are kept in VFPU registers here and are not saved: a loaded
++ * state keeps its place in the kernel and starts them again. */
++void CC_save_state(uint8_t *out)
++{
++   unsigned i;
++
++   out = CC_put32(out, CC_accumulated_samples);
++   for (i = 4; i < CC_STATE_SIZE; i++)
++      *out++ = 0;
++}
++
++void CC_load_state(const uint8_t *in)
++{
++   uint32_t accumulated = CC_get32(&in);
++
++   CC_init();
++   if (accumulated < 32)
++      CC_accumulated_samples = accumulated;
++}
+ #else /* !_MIPS_ARCH_ALLEGREX */
+ 
+ #ifndef CC_RESAMPLER_NO_HIGHPASS
+@@ -230,4 +268,44 @@ void CC_renderaudio(audio_frame_t* sound_buf, unsigned samples)
+    CC_next_l    = next_l;
+    CC_next_r    = next_r;
+ }
++
++void CC_save_state(uint8_t *out)
++{
++   out = CC_put32(out, CC_accumulated_samples);
++   out = CC_put32(out, (uint32_t)CC_current_l);
++   out = CC_put32(out, (uint32_t)CC_current_r);
++   out = CC_put32(out, (uint32_t)CC_next_l);
++   out = CC_put32(out, (uint32_t)CC_next_r);
++#ifndef CC_RESAMPLER_NO_HIGHPASS
++   out = CC_put32(out, (uint32_t)CC_prevsmpl_l);
++   out = CC_put32(out, (uint32_t)CC_prevsmpl_r);
++   out = CC_put32(out, (uint32_t)CC_highpass_l);
++   out = CC_put32(out, (uint32_t)CC_highpass_r);
++#else
++   out = CC_put32(out, 0);
++   out = CC_put32(out, 0);
++   out = CC_put32(out, 0);
++   out = CC_put32(out, 0);
++#endif
++}
++
++void CC_load_state(const uint8_t *in)
++{
++   CC_accumulated_samples = CC_get32(&in);
++   CC_current_l = (int32_t)CC_get32(&in);
++   CC_current_r = (int32_t)CC_get32(&in);
++   CC_next_l    = (int32_t)CC_get32(&in);
++   CC_next_r    = (int32_t)CC_get32(&in);
++#ifndef CC_RESAMPLER_NO_HIGHPASS
++   CC_prevsmpl_l = (int16_t)CC_get32(&in);
++   CC_prevsmpl_r = (int16_t)CC_get32(&in);
++   CC_highpass_l = (int32_t)CC_get32(&in);
++   CC_highpass_r = (int32_t)CC_get32(&in);
++#endif
++
++   /* Not a state this resampler saved: the place in the kernel would be
++    * outside it. */
++   if (CC_accumulated_samples >= 32)
++      CC_init();
++}
+ #endif /* _MIPS_ARCH_ALLEGREX */
+diff --git a/libgambatte/libretro/cc_resampler.h b/libgambatte/libretro/cc_resampler.h
+index 76e5d9f..db278c6 100644
+--- a/libgambatte/libretro/cc_resampler.h
++++ b/libgambatte/libretro/cc_resampler.h
+@@ -37,6 +37,13 @@ extern void audio_out_buffer_write(int16_t *samples, size_t num_samples);
+ void CC_init(void);
+ void CC_renderaudio(audio_frame_t *sound_buf, unsigned samples);
+ 
++/* The resampler's state, for a save state: CC_STATE_SIZE bytes,
++ * little-endian. */
++#define CC_STATE_SIZE 36
++
++void CC_save_state(uint8_t *out);
++void CC_load_state(const uint8_t *in);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index efd1537..52988b3 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -161,6 +161,7 @@ bool use_official_bootloader = false;
+  * buffer no more than ~50% full. (2 * 549) = 1098,
+  * so add some padding and round up to (1024 + 512) */
+ #define BLIP_BUFFER_SIZE (1024 + 512)
++#define BLIP_TAPS 32
+ 
+ static blipper_t *resampler_l = NULL;
+ static blipper_t *resampler_r = NULL;
+@@ -337,8 +338,8 @@ static void audio_resampler_init(bool startup)
+       CC_init();
+    else
+    {
+-      resampler_l = blipper_new(32, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
+-      resampler_r = blipper_new(32, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
++      resampler_l = blipper_new(BLIP_TAPS, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
++      resampler_r = blipper_new(BLIP_TAPS, 0.85, 6.5, 64, BLIP_BUFFER_SIZE, NULL);
+ 
+       /* It is possible for blipper_new() to fail,
+        * must handle errors */
+@@ -2055,10 +2056,151 @@ static INLINE void invalidate_serialize_size(void)
+    serialize_size = 0;
+ }
+ 
++#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
++/* While a port is attached a state ends with a block of what a frame edge
++ * leaves outside the machine: the link's clock and ports, the resampler and
++ * both pictures. A fixed span ends most frames in the middle of a picture,
++ * so the one being drawn is part of the state, and a resampler started
++ * again would not give the next frame the samples it gave the run the
++ * state was saved in. Little-endian:
++ *
++ *    "GBLK" | u32 version | u32 size of the block | the link's record |
++ *    u8 resampler | its state, in a field as long as the longest |
++ *    the picture shown | the picture being drawn
++ *
++ * each picture VIDEO_HEIGHT rows of GB_SCREEN_WIDTH pixels. */
++#define LINK_STATE_VERSION     1
++#define LINK_STATE_HEADER_SIZE 12
++#define LINK_STATE_CC          1
++#define LINK_STATE_BLIPPER     2
++#define LINK_STATE_PICTURE_SIZE \
++   (GB_SCREEN_WIDTH * VIDEO_HEIGHT * sizeof(gambatte::video_pixel_t))
++
++static size_t link_state_audio_size(void)
++{
++   size_t blip = 2 * blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
++   return blip > CC_STATE_SIZE ? blip : CC_STATE_SIZE;
++}
++
++static size_t link_state_size(void)
++{
++   static size_t size = 0;
++   if (size == 0)
++      size = LINK_STATE_HEADER_SIZE + link_ports.stateSize()
++            + 1 + link_state_audio_size() + 2 * LINK_STATE_PICTURE_SIZE;
++   return size;
++}
++
++static unsigned char *link_state_save_picture(unsigned char *out,
++      const gambatte::video_pixel_t *picture)
++{
++   unsigned x, y, i;
++
++   for (y = 0; y < VIDEO_HEIGHT; y++, picture += VIDEO_PITCH)
++      for (x = 0; x < GB_SCREEN_WIDTH; x++)
++         for (i = 0; i < sizeof(gambatte::video_pixel_t); i++)
++            *out++ = (unsigned char)(picture[x] >> (8 * i));
++   return out;
++}
++
++static const unsigned char *link_state_load_picture(const unsigned char *in,
++      gambatte::video_pixel_t *picture)
++{
++   unsigned x, y, i;
++
++   for (y = 0; y < VIDEO_HEIGHT; y++, picture += VIDEO_PITCH)
++   {
++      for (x = 0; x < GB_SCREEN_WIDTH; x++)
++      {
++         gambatte::video_pixel_t pixel = 0;
++         for (i = 0; i < sizeof(gambatte::video_pixel_t); i++)
++            pixel |= (gambatte::video_pixel_t)*in++ << (8 * i);
++         picture[x] = pixel;
++      }
++   }
++   return in;
++}
++
++static void link_state_save(unsigned char *out)
++{
++   LinkStateOut head(out);
++   size_t blip = blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
++
++   head.u8('G');
++   head.u8('B');
++   head.u8('L');
++   head.u8('K');
++   head.u32(LINK_STATE_VERSION);
++   head.u32((uint32_t)link_state_size());
++   out += LINK_STATE_HEADER_SIZE;
++
++   link_ports.saveState(out);
++   out += link_ports.stateSize();
++
++   memset(out, 0, 1 + link_state_audio_size());
++   if (use_cc_resampler)
++   {
++      out[0] = LINK_STATE_CC;
++      CC_save_state(out + 1);
++   }
++   else
++   {
++      out[0] = LINK_STATE_BLIPPER;
++      blipper_save_state(resampler_l, out + 1);
++      blipper_save_state(resampler_r, out + 1 + blip);
++   }
++   out += 1 + link_state_audio_size();
++
++   out = link_state_save_picture(out, video_buf);
++   link_state_save_picture(out, video_buf_draw);
++}
++
++/* Whether a block this version wrote starts at 'in'. */
++static bool link_state_valid(const unsigned char *in)
++{
++   LinkStateIn head(in);
++
++   return head.u8() == 'G' && head.u8() == 'B'
++       && head.u8() == 'L' && head.u8() == 'K'
++       && head.u32() == LINK_STATE_VERSION
++       && head.u32() == link_state_size();
++}
++
++static void link_state_load(const unsigned char *in)
++{
++   size_t blip = blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
++
++   in += LINK_STATE_HEADER_SIZE;
++   link_ports.loadState(in);
++   in += link_ports.stateSize();
++
++   /* A state saved under the other resampler has nothing for this one,
++    * which stays as retro_unserialize has just started it. */
++   if (use_cc_resampler)
++   {
++      if (in[0] == LINK_STATE_CC)
++         CC_load_state(in + 1);
++   }
++   else if (in[0] == LINK_STATE_BLIPPER)
++   {
++      blipper_load_state(resampler_l, in + 1);
++      blipper_load_state(resampler_r, in + 1 + blip);
++   }
++   in += 1 + link_state_audio_size();
++
++   in = link_state_load_picture(in, video_buf);
++   link_state_load_picture(in, video_buf_draw);
++}
++#endif
++
+ size_t retro_serialize_size(void)
+ {
+    if (serialize_size == 0)
+       serialize_size = gb.stateSize();
++#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
++   if (link_ports.attached())
++      return serialize_size + link_state_size();
++#endif
+    return serialize_size;
+ }
+ 
+@@ -2068,11 +2210,34 @@ bool retro_serialize(void *data, size_t size)
+       return false;
+ 
+    gb.saveState(data);
++#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
++   if (link_ports.attached())
++      link_state_save((unsigned char*)data + size - link_state_size());
++#endif
+    return true;
+ }
+ 
+ bool retro_unserialize(const void *data, size_t size)
+ {
++#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
++   size_t gb_size = retro_serialize_size();
++   const unsigned char *link_state = NULL;
++
++   /* While a port is attached a state is the machine's with the link's
++    * block after it, or the machine's alone, taken with no port attached. */
++   if (link_ports.attached())
++   {
++      gb_size -= link_state_size();
++      if (size > gb_size)
++      {
++         link_state = (const unsigned char*)data + gb_size;
++         if (size != gb_size + link_state_size() || !link_state_valid(link_state))
++            return false;
++         size = gb_size;
++      }
++   }
++#endif
++
+    /* gb.loadState now bounds-checks against the buffer size
+     * and returns false on malformed input. Treat a parser
+     * failure as an unserialize failure so the frontend can
+@@ -2114,6 +2279,21 @@ bool retro_unserialize(const void *data, size_t size)
+     * pre-load timeline don't bleed into the loaded state. */
+    reset_frame_blending_buffers();
+ 
++#if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
++   /* The link's block puts the resampler and both pictures back as they
++    * stood, and the next frame goes on from them. A state without it has
++    * neither: the pictures go black, the resampler stays as started above
++    * and the link keeps its ticks and forgets the rest. */
++   if (link_state)
++      link_state_load(link_state);
++   else if (link_ports.attached())
++   {
++      link_ports.forget();
++      memset(video_buf, 0, VIDEO_BUFF_SIZE);
++      memset(video_buf_draw, 0, VIDEO_BUFF_SIZE);
++   }
++#endif
++
+    return true;
+ }
+ 
+diff --git a/libgambatte/libretro/link_infrared.cpp b/libgambatte/libretro/link_infrared.cpp
+index e87be80..e5fbca5 100644
+--- a/libgambatte/libretro/link_infrared.cpp
++++ b/libgambatte/libretro/link_infrared.cpp
+@@ -244,10 +244,8 @@ void LinkInfrared::received(uint64_t tick, unsigned from, const unsigned char *d
+ 	queue(edge);
+ }
+ 
+-void LinkInfrared::membership(bool changed)
++void LinkInfrared::membership()
+ {
+-	(void)changed;
+-
+ 	/* Forget who was lit, and say so again if this machine is. What was in
+ 	 * view a moment ago is not evidence about what is in view now, and a unit
+ 	 * that came into view since has never been told anything. The count may
+@@ -281,3 +279,70 @@ void LinkInfrared::running(uint64_t tick)
+ 	LinkPortBase::running(tick);
+ 	tell();
+ }
++
++/* The waiting edges are written oldest first and field by field, and the
++ * rest of the ring as zeros: where the ring's head stands, what an Edge's
++ * padding holds and what the free slots last held are not the port's
++ * state, and two machines in one state save the same bytes. horizon_ is
++ * not in the record: ask() sets it at every advance. */
++void LinkInfrared::saveState(LinkStateOut &out) const
++{
++	unsigned i;
++
++	LinkPortBase::saveState(out);
++	out.u8(rp_);
++	out.u8(led_);
++	out.u8(told_);
++	out.u64(delay_);
++	out.u64(lastEdge_);
++	out.u8(edgeSeen_);
++	out.u32(lit_);
++	out.u32(edgeCount_);
++	for (i = 0; i < EDGE_MAX; i++)
++	{
++		if (i < edgeCount_)
++		{
++			const Edge &edge = edges_[(edgeHead_ + i) % EDGE_MAX];
++
++			out.u64(edge.tick);
++			out.u8(edge.from);
++			out.u8(edge.on);
++		}
++		else
++			out.zeros(8 + 2);
++	}
++}
++
++void LinkInfrared::loadState(LinkStateIn &in)
++{
++	unsigned i;
++
++	LinkPortBase::loadState(in);
++	rp_ = in.u8();
++	led_ = in.u8() != 0;
++	told_ = in.u8() != 0;
++	delay_ = in.u64();
++	/* It grows only to meet a promise, at most the idle horizon ahead. */
++	if (delay_ > IR_IDLE_HORIZON)
++		delay_ = IR_IDLE_HORIZON;
++	lastEdge_ = in.u64();
++	edgeSeen_ = in.u8() != 0;
++	lit_ = in.u32();
++	edgeCount_ = in.u32();
++	if (edgeCount_ > EDGE_MAX)
++		edgeCount_ = EDGE_MAX;
++	edgeHead_ = 0;
++	for (i = 0; i < EDGE_MAX; i++)
++	{
++		edges_[i].tick = in.u64();
++		edges_[i].from = in.u8();
++		edges_[i].on = in.u8();
++	}
++}
++
++void LinkInfrared::forget()
++{
++	/* restored() has taken the LED from the state's RP, and the peers
++	 * hear of it as the next chunk starts. */
++	forgetPeers();
++}
+diff --git a/libgambatte/libretro/link_infrared.h b/libgambatte/libretro/link_infrared.h
+index 3171a8d..df40e11 100644
+--- a/libgambatte/libretro/link_infrared.h
++++ b/libgambatte/libretro/link_infrared.h
+@@ -53,6 +53,9 @@ class LinkInfrared : public gambatte::InfraredIO, public LinkPortBase
+ 		/* LinkPort. */
+ 		virtual void ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request);
+ 		virtual void running(uint64_t tick);
++		virtual void saveState(LinkStateOut &out) const;
++		virtual void loadState(LinkStateIn &in);
++		virtual void forget();
+ 
+ 		/* InfraredIO. */
+ 		virtual void begin(unsigned long cc, bool doubleSpeed);
+@@ -64,7 +67,7 @@ class LinkInfrared : public gambatte::InfraredIO, public LinkPortBase
+ 		/* LinkPortBase. */
+ 		virtual void attached();
+ 		virtual void detached();
+-		virtual void membership(bool changed);
++		virtual void membership();
+ 		virtual void received(uint64_t tick, unsigned from,
+ 		                      const unsigned char *data, size_t len);
+ 		virtual void due();
+diff --git a/libgambatte/libretro/link_port_base.cpp b/libgambatte/libretro/link_port_base.cpp
+index 1e3bd25..0d95619 100644
+--- a/libgambatte/libretro/link_port_base.cpp
++++ b/libgambatte/libretro/link_port_base.cpp
+@@ -71,9 +71,8 @@ void LinkPortBase::stop()
+ 	detached();
+ }
+ 
+-void LinkPortBase::refreshPeers()
++void LinkPortBase::readPeers()
+ {
+-	unsigned was = peers_;
+ 	unsigned count = 0;
+ 	int id;
+ 
+@@ -89,8 +88,14 @@ void LinkPortBase::refreshPeers()
+ 		index_ = id;
+ 		peers_ = count;
+ 	}
++}
++
++void LinkPortBase::refreshPeers()
++{
++	unsigned was = peers_;
+ 
+-	membership(peers_ != was);
++	readPeers();
++	membership();
+ 	if (peers_ != was)
+ 		gambatte_log(RETRO_LOG_INFO, "%s: %u %s, this one is %d\n",
+ 		             name_, peers_, company_, index_);
+@@ -183,3 +188,23 @@ void LinkPortBase::stopped()
+ 	running_ = false;
+ 	haveRaw_ = false;
+ }
++
++/* Not in the record: the membership, which a load reads from the bus as
++ * it stands then, cabled as it may be since the state was saved; and
++ * running_, haveRaw_ and lastRaw_, as stopped() ends every chunk without
++ * an anchor: a state is saved between two frames, where no chunk runs and
++ * lastRaw_ is not read. */
++void LinkPortBase::saveState(LinkStateOut &out) const
++{
++	out.u64(now_);
++	out.u64(promise_);
++	out.u64(lastStamp_);
++}
++
++void LinkPortBase::loadState(LinkStateIn &in)
++{
++	now_ = in.u64();
++	promise_ = in.u64();
++	lastStamp_ = in.u64();
++	readPeers();
++}
+diff --git a/libgambatte/libretro/link_port_base.h b/libgambatte/libretro/link_port_base.h
+index cba1415..d7fa89e 100644
+--- a/libgambatte/libretro/link_port_base.h
++++ b/libgambatte/libretro/link_port_base.h
+@@ -30,6 +30,8 @@ class LinkPortBase : public LinkPort
+ 		virtual void running(uint64_t tick);
+ 		virtual void stopped();
+ 		virtual uint64_t dueAt() const { return RETRO_LINK_UNBOUNDED; }
++		virtual void saveState(LinkStateOut &out) const;
++		virtual void loadState(LinkStateIn &in);
+ 
+ 	protected:
+ 		/* `name` starts the port's log lines; `company` is what the ones
+@@ -46,9 +48,9 @@ class LinkPortBase : public LinkPort
+ 		 * cannot, the port behaves as if nobody else were there. */
+ 		virtual bool carries(unsigned count) { (void)count; return true; }
+ 
+-		/* The membership was read again; `changed` when the count the
+-		 * driver sees is not what it was. */
+-		virtual void membership(bool changed) = 0;
++		/* The membership was read again: the port was attached, or the bus
++		 * reported a change, which the count need not show. */
++		virtual void membership() = 0;
+ 
+ 		/* A message the last advance made receivable. `data` is the bus's
+ 		 * own copy, gone when this returns. */
+@@ -85,6 +87,7 @@ class LinkPortBase : public LinkPort
+ 		void broadcast(uint64_t tick, const unsigned char *msg, size_t len);
+ 
+ 	private:
++		void readPeers();
+ 		void refreshPeers();
+ 		void drain();
+ 
+diff --git a/libgambatte/libretro/link_ports.cpp b/libgambatte/libretro/link_ports.cpp
+index 75a0e99..ff81592 100644
+--- a/libgambatte/libretro/link_ports.cpp
++++ b/libgambatte/libretro/link_ports.cpp
+@@ -58,6 +58,91 @@ void LinkPorts::restart()
+ 		grant_[i] = RETRO_LINK_UNBOUNDED;
+ }
+ 
++/* A state is saved between two frames, where ran_ is 0 and the grants of
++ * the frame before bind nothing: the next frame-start advance reports the
++ * frame edge and replaces them. The carry is saved, as the machine still
++ * stands that far past the edge. */
++void LinkPorts::save(LinkStateOut &out) const
++{
++	unsigned i;
++
++	out.u64(start_);
++	out.u32((uint32_t)carry_);
++	for (i = 0; i < count_; i++)
++	{
++		if (ports_[i]->handle())
++		{
++			out.u8(1);
++			ports_[i]->saveState(out);
++		}
++		else
++			out.zeros(1 + recordSize(i));
++	}
++}
++
++size_t LinkPorts::recordSize(unsigned i) const
++{
++	LinkStateOut count(0);
++
++	ports_[i]->saveState(count);
++	return count.size();
++}
++
++size_t LinkPorts::stateSize() const
++{
++	LinkStateOut count(0);
++
++	save(count);
++	return count.size();
++}
++
++void LinkPorts::saveState(unsigned char *out) const
++{
++	LinkStateOut to(out);
++
++	save(to);
++}
++
++void LinkPorts::loadState(const unsigned char *in)
++{
++	LinkStateIn from(in);
++	unsigned i;
++
++	start_ = from.u64();
++	carry_ = from.u32();
++	/* A real carry is one instruction's overrun. */
++	if (carry_ >= FRAME_SAMPLES)
++		carry_ = 0;
++	ran_ = 0;
++	for (i = 0; i < MAX_PORTS; i++)
++		grant_[i] = RETRO_LINK_UNBOUNDED;
++
++	for (i = 0; i < count_; i++)
++	{
++		bool held = from.u8() != 0;
++
++		if (held && ports_[i]->handle())
++			ports_[i]->loadState(from);
++		else
++		{
++			if (ports_[i]->handle())
++				ports_[i]->forget();
++			from.skip(recordSize(i));
++		}
++	}
++}
++
++void LinkPorts::forget()
++{
++	unsigned i;
++
++	carry_ = 0;
++	ran_ = 0;
++	for (i = 0; i < count_; i++)
++		if (ports_[i]->handle())
++			ports_[i]->forget();
++}
++
+ /* An instruction run past a grant or the span's end counts as stopping there,
+  * so no port is told it stands past either. */
+ uint64_t LinkPorts::reported(unsigned i, uint64_t now) const
+@@ -180,7 +265,8 @@ void LinkPorts::produced(unsigned samples)
+ void LinkPorts::frameEnd()
+ {
+ 	advance(false);
+-	carry_ = carry_ + ran_ - FRAME_SAMPLES;
++	/* Nothing ran if a loaded start_ wrapped the span's end. */
++	carry_ = carry_ + ran_ > FRAME_SAMPLES ? carry_ + ran_ - FRAME_SAMPLES : 0;
+ 	ran_ = 0;
+ 	start_ += SPAN;
+ }
+diff --git a/libgambatte/libretro/link_ports.h b/libgambatte/libretro/link_ports.h
+index 4565c67..5b0f038 100644
+--- a/libgambatte/libretro/link_ports.h
++++ b/libgambatte/libretro/link_ports.h
+@@ -6,6 +6,77 @@
+ 
+ #include <libretro.h>
+ 
++/* The fields of a save state record, little-endian. Without a buffer the
++ * writer only counts, which is how a record's size is found. */
++class LinkStateOut
++{
++	public:
++		explicit LinkStateOut(unsigned char *to) : to_(to), size_(0) {}
++
++		void u8(unsigned value)
++		{
++			if (to_)
++				to_[size_] = (unsigned char)value;
++			size_++;
++		}
++
++		void u32(uint32_t value)
++		{
++			unsigned i;
++
++			for (i = 0; i < 4; i++)
++				u8((value >> (8 * i)) & 0xFF);
++		}
++
++		void u64(uint64_t value)
++		{
++			u32((uint32_t)value);
++			u32((uint32_t)(value >> 32));
++		}
++
++		void zeros(size_t count)
++		{
++			while (count--)
++				u8(0);
++		}
++
++		size_t size() const { return size_; }
++
++	private:
++		unsigned char *to_;
++		size_t size_;
++};
++
++class LinkStateIn
++{
++	public:
++		explicit LinkStateIn(const unsigned char *from) : from_(from) {}
++
++		unsigned u8() { return *from_++; }
++
++		uint32_t u32()
++		{
++			uint32_t value = 0;
++			unsigned i;
++
++			for (i = 0; i < 4; i++)
++				value |= (uint32_t)u8() << (8 * i);
++			return value;
++		}
++
++		uint64_t u64()
++		{
++			uint64_t value = u32();
++
++			return value | ((uint64_t)u32() << 32);
++		}
++
++		void skip(size_t count) { from_ += count; }
++
++	private:
++		const unsigned char *from_;
++};
++
+ /* One port of the frontend's link bus, driven by LinkPorts. Ticks are link
+  * ticks of 1/8388608 s, four to a sample of the machine's sound. */
+ class LinkPort
+@@ -38,6 +109,17 @@ class LinkPort
+ 		 * apply; RETRO_LINK_UNBOUNDED when nothing waits. The machine stops
+ 		 * there, and running() of the next chunk does it. */
+ 		virtual uint64_t dueAt() const = 0;
++
++		/* What the port holds at a frame edge, as a record of one size
++		 * whatever it holds: a state loaded in another process must go on
++		 * as this one would have. */
++		virtual void saveState(LinkStateOut &out) const = 0;
++		virtual void loadState(LinkStateIn &in) = 0;
++
++		/* A state with no record of the port was loaded. The port keeps
++		 * its ticks, and forgets what its peers sent and what it took
++		 * from them. */
++		virtual void forget() = 0;
+ };
+ 
+ /* The machine's clock on the link while a port is attached: every retro_run
+@@ -70,9 +152,22 @@ class LinkPorts
+ 
+ 		void frameEnd();
+ 
++		/* The clock and every port at a frame edge, for a save state: the
++		 * frame-start tick, the carry, then each port's record, or zeros
++		 * for a port that is not attached. */
++		size_t stateSize() const;
++		void saveState(unsigned char *out) const;
++		void loadState(const unsigned char *in);
++
++		/* A state taken with no port attached was loaded. */
++		void forget();
++
+ 	private:
+ 		enum { MAX_PORTS = 2 };
+ 
++		void save(LinkStateOut &out) const;
++		size_t recordSize(unsigned i) const;
++
+ 		void advance(bool frameStart);
+ 		uint64_t reported(unsigned i, uint64_t now) const;
+ 
+diff --git a/libgambatte/libretro/link_serial.cpp b/libgambatte/libretro/link_serial.cpp
+index 36bc495..c613ba9 100644
+--- a/libgambatte/libretro/link_serial.cpp
++++ b/libgambatte/libretro/link_serial.cpp
+@@ -268,28 +268,29 @@ bool LinkSerial::carries(unsigned count)
+ 	return false;
+ }
+ 
+-void LinkSerial::membership(bool changed)
++void LinkSerial::membership()
+ {
+-	if (changed)
+-	{
+-		/* Forget the other end, and say everything again.
+-		 *
+-		 * What was on the wire a moment ago is not evidence about what is on it
+-		 * now: a lead that has moved may be joining two different machines, and
+-		 * even the same one has been running unwatched in the meantime. Keeping
+-		 * the last state read would let a machine clock a byte out of a register
+-		 * it has not been told the contents of since before the cable moved.
+-		 *
+-		 * And a machine cabled in after the last change would otherwise never hear
+-		 * a state at all, leaving both ends waiting to be told the other was
+-		 * there. Anything already in flight belonged to the old cable and goes
+-		 * with it. */
+-		peerSb_ = 0xFF;
+-		peerArmed_ = false;
+-		published_ = false;
+-		clockReady_ = false;
+-		pendingCount_ = 0;
+-	}
++	/* Forget the other end, and say everything again.
++	 *
++	 * What was on the wire a moment ago is not evidence about what is on it
++	 * now: a lead that has moved may be joining two different machines, and
++	 * even the same one has been running unwatched in the meantime. Keeping
++	 * the last state read would let a machine clock a byte out of a register
++	 * it has not been told the contents of since before the cable moved.
++	 *
++	 * And a machine cabled in after the last change would otherwise never hear
++	 * a state at all, leaving both ends waiting to be told the other was
++	 * there. Anything already in flight belonged to the old cable and goes
++	 * with it.
++	 *
++	 * The count need not have changed: a peer may leave and come back at one
++	 * frame edge, and a state saved before this port heard of a change loads
++	 * with the count the change left. */
++	peerSb_ = 0xFF;
++	peerArmed_ = false;
++	published_ = false;
++	clockReady_ = false;
++	pendingCount_ = 0;
+ }
+ 
+ void LinkSerial::ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request)
+@@ -332,6 +333,85 @@ void LinkSerial::running(uint64_t tick)
+ 	checkable_ = false;
+ }
+ 
++/* Not in the record: doubleSpeed_, which the machine's first report of a
++ * chunk sets before anything reads it, and horizon_ and grain_, which ask()
++ * sets from fastSeen_ at every advance. The slots of pending_ past
++ * pendingCount_ hold messages already applied, so they are written as
++ * zeros: two machines in one state save the same bytes however they came
++ * to it. */
++void LinkSerial::saveState(LinkStateOut &out) const
++{
++	unsigned i;
++
++	LinkPortBase::saveState(out);
++	out.u8(fastSeen_);
++	out.u8(peerSb_);
++	out.u8(peerArmed_);
++	out.u8(lastSb_);
++	out.u8(lastFlags_);
++	out.u8(published_);
++	out.u64(busyUntil_);
++	out.u8(busy_);
++	out.u8(clockReady_);
++	out.u64(clockAt_);
++	out.u8(clockSb_);
++	out.u8(clockFast_);
++	out.u8(pendingCount_);
++	for (i = 0; i < PENDING_MAX; i++)
++	{
++		if (i < pendingCount_)
++		{
++			out.u64(pending_[i].tick);
++			out.u8(pending_[i].type);
++			out.u8(pending_[i].sb);
++			out.u8(pending_[i].flags);
++		}
++		else
++			out.zeros(8 + 3);
++	}
++}
++
++void LinkSerial::loadState(LinkStateIn &in)
++{
++	unsigned i;
++
++	LinkPortBase::loadState(in);
++	fastSeen_ = in.u8() != 0;
++	peerSb_ = in.u8();
++	peerArmed_ = in.u8() != 0;
++	lastSb_ = in.u8();
++	lastFlags_ = in.u8();
++	published_ = in.u8() != 0;
++	busyUntil_ = in.u64();
++	busy_ = in.u8() != 0;
++	clockReady_ = in.u8() != 0;
++	clockAt_ = in.u64();
++	clockSb_ = in.u8();
++	clockFast_ = in.u8() != 0;
++	pendingCount_ = in.u8();
++	if (pendingCount_ > PENDING_MAX)
++		pendingCount_ = PENDING_MAX;
++	for (i = 0; i < PENDING_MAX; i++)
++	{
++		pending_[i].tick = in.u64();
++		pending_[i].type = in.u8();
++		pending_[i].sb = in.u8();
++		pending_[i].flags = in.u8();
++	}
++}
++
++void LinkSerial::forget()
++{
++	/* The machine's registers are another state's: its own side of the
++	 * wire starts again, as at a reset, and what the peer had said or
++	 * clocked was said to the machine that is gone. */
++	reset();
++	peerSb_ = 0xFF;
++	peerArmed_ = false;
++	clockReady_ = false;
++	pendingCount_ = 0;
++}
++
+ void LinkSerial::tick(unsigned long cc, bool doubleSpeed, unsigned char sb, unsigned char sc)
+ {
+ 	if (!inChunk())
+diff --git a/libgambatte/libretro/link_serial.h b/libgambatte/libretro/link_serial.h
+index 5d4be62..7a94326 100644
+--- a/libgambatte/libretro/link_serial.h
++++ b/libgambatte/libretro/link_serial.h
+@@ -67,6 +67,9 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 		virtual void ask(uint64_t tick, uint64_t frameEnd, uint64_t &safe, uint64_t &request);
+ 		virtual uint64_t dueAt() const;
+ 		virtual void running(uint64_t tick);
++		virtual void saveState(LinkStateOut &out) const;
++		virtual void loadState(LinkStateIn &in);
++		virtual void forget();
+ 
+ 		/* SerialIO. */
+ 		virtual bool check(unsigned char out, unsigned char &in, bool &fastCgb);
+@@ -79,7 +82,7 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 		virtual void attached();
+ 		virtual void detached();
+ 		virtual bool carries(unsigned count);
+-		virtual void membership(bool changed);
++		virtual void membership();
+ 		virtual void received(uint64_t tick, unsigned from,
+ 		                      const unsigned char *data, size_t len);
+ 		virtual void due();
+-- 
+2.53.0
+

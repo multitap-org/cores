@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davey <davidralphhughes@gmail.com>
+Date: Mon, 23 Nov 2026 03:55:41 -0800
+Subject: [PATCH] memory: give infrared_io.h the GPLv2 license header
+
+The block its sibling serial_io.h carries, with the copyright of Ryan
+McClelland, who wrote the file and agreed to it.
+---
+From libretro/gambatte-libretro pull request #292 by Davey-Hughes
+(https://github.com/libretro/gambatte-libretro/pull/292, branch
+Davey-Hughes:link-interface-pr), rebased onto b14881d unchanged.
+
+ libgambatte/src/infrared_io.h | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/libgambatte/src/infrared_io.h b/libgambatte/src/infrared_io.h
+index 2dcb1c9..4522dd5 100644
+--- a/libgambatte/src/infrared_io.h
++++ b/libgambatte/src/infrared_io.h
+@@ -1,3 +1,21 @@
++//
++//   Copyright (C) 2026 by Ryan McClelland <rymcclel@gmail.com>
++//
++//   This program is free software; you can redistribute it and/or modify
++//   it under the terms of the GNU General Public License version 2 as
++//   published by the Free Software Foundation.
++//
++//   This program is distributed in the hope that it will be useful,
++//   but WITHOUT ANY WARRANTY; without even the implied warranty of
++//   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++//   GNU General Public License version 2 for more details.
++//
++//   You should have received a copy of the GNU General Public License
++//   version 2 along with this program; if not, write to the
++//   Free Software Foundation, Inc.,
++//   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
++//
++
+ #ifndef INFRARED_IO_H
+ #define INFRARED_IO_H
+ 
+-- 
+2.53.0
+
