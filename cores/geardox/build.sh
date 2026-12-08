@@ -4,5 +4,9 @@
 # cross-compiling fixes). The license stays at the source's root.
 set -eu
 . "$REPO_ROOT/scripts/libretro-make.sh"
+# Android: the bundled FluidSynth logs with __android_log_print (liblog).
+if [ "$PLATFORM" = android ]; then
+    export LDFLAGS="${LDFLAGS:-} -llog"
+fi
 cd platforms/libretro
 libretro_make geardox
