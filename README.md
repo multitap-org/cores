@@ -11,7 +11,11 @@ before building and part of the source archive).
   (`main`: listed by default; `legacy`: older versions of a core, and
   `experimental`: unsupported or not fully working in piccolo, both hidden
   until the user ticks OLDER VERSIONS / EXPERIMENTAL in TOOLS > CORES), build
-  tools, smoke-test content.
+  tools, smoke-test content, `web` (the core has a web build: piccolo's Play
+  builds every such core from this repository's main, no change to piccolo
+  needed; the value is the touch gamepad its page shows, `gb` or `snes`) and
+  `web_text` (optional: a key of Play's strings for the core's line on the
+  start page instead of its systems).
 - `cores/<core>/*.patch`: our changes to the core (Multitap's API additions,
   `libretro_extensions.h` from host-libretro), applied in name order.
 - `cores/<core>/build.sh`: how the core is built (the toolchain comes from

@@ -157,12 +157,27 @@ jobs:
   # runs scripts/build-core.sh <core> web from its deps/cores). Built here so a
   # core that stops building for the web shows up in this repo first. Not in
   # the release: piccolo builds them itself, with the emsdk it pins.
+  # The cores with a web build: core.cfg web=<pad> (piccolo's Play builds
+  # every one of them from this repository's main).
+  web-cores:
+    name: Web cores
+    runs-on: ubuntu-24.04
+    outputs:
+      cores: ${{ steps.list.outputs.cores }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          cores=$(grep -l '^web=' cores/*/core.cfg | cut -d / -f 2 | sed 's/.*/"&"/' | paste -sd , -)
+          echo "cores=[$cores]" | tee -a "$GITHUB_OUTPUT"
+
   web:
     name: ${{ matrix.core }} (web)
+    needs: web-cores
     strategy:
       fail-fast: false
       matrix:
-        core: [sameboy, snes9x, piccobots, gearboy, gearsystem, geargrafx, gearlynx, beetle-pce, beetle-wswan, beetle-ngp, beetle-vb, dosbox-pure]
+        core: ${{ fromJSON(needs.web-cores.outputs.cores) }}
     runs-on: ubuntu-24.04
     env:
       EMSDK_VERSION: 6.0.13   # piccolo's web build (.github/workflows/web.yml)
