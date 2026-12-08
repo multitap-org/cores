@@ -1,0 +1,231 @@
+From 51ae66a2bcbaaec6b6ced0c58850517cd852167d Mon Sep 17 00:00:00 2001
+From: andres-asm <andres-asm@retromods.org>
+Date: Tue, 8 Dec 2026 07:18:11 -0500
+Subject: [PATCH] libretro: one verdict per link transfer
+
+The clocking end decides once whether a transfer took place (the peer was
+armed and its byte was taken, or it read 0xFF) and sends that verdict, the
+byte taken and a running transfer count in CLOCK's spare bytes. The peer
+follows it at the clock's stamp instead of deciding from its own state a
+horizon later: asked separately, the two ends could disagree, which left
+one Game Boy a byte ahead for good (seen in Super Mario Bros. Deluxe's VS
+level select). A count out of step logs "Link cable: desync at transfer N".
+Same byte layout as Gambatte Link and mGBA Link; a CLOCK without a verdict
+is handled as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libretro/link_sio.c | 106 +++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 94 insertions(+), 12 deletions(-)
+
+diff --git a/libretro/link_sio.c b/libretro/link_sio.c
+index efc58a7..897effc 100644
+--- a/libretro/link_sio.c
++++ b/libretro/link_sio.c
+@@ -9,9 +9,22 @@
+  *   CLOCK (2): byte 2 = the byte the clocking end shifts out, byte 3 bit 1 =
+  *              FAST (the Game Boy Color's 262144 Hz rate).
+  * The end on the internal clock sends CLOCK as its transfer starts and shifts
+- * in the byte of the peer's last STATE. A peer ARMED once its clock reaches
+- * the CLOCK's stamp shifts in the CLOCK's byte over the transfer's length
+- * (8192 ticks, 256 when FAST); a CLOCK not taken within that is dropped.
++ * in the byte of the peer's last STATE.
++ *
++ * ONE VERDICT PER TRANSFER. Whether a transfer took place is decided once, by
++ * the clocking end, out of the last STATE it heard, and rides in CLOCK's
++ * spare bytes; the peer follows it at the clock's stamp instead of asking
++ * whether it is armed itself (asked separately, the two ends answer from
++ * moments a horizon apart and can disagree, which leaves one Game Boy a byte
++ * ahead for good). The layout Gambatte Link and mGBA Link use too:
++ *   byte 3 bit 2  VERDICT, the clock carries one
++ *   byte 3 bit 3  TOOK, the clocker counted the peer as armed
++ *   byte 4        the byte taken from the peer (0xFF if none)
++ *   bytes 5-7     transfers that took place, little-endian, 24 bits
++ * A CLOCK without a verdict (a driver that sends none) is taken if the peer
++ * is ARMED within the transfer's length (8192 ticks, 256 when FAST) of its
++ * stamp, else dropped. A count out of step is logged as "Link cable: desync
++ * at transfer N".
+  *
+  * Determinism: messages are acted on at their landing tick, between
+  * instructions, never when they arrive; nothing reads a host clock. */
+@@ -47,6 +60,9 @@
+ #define LINK_MSG_CLOCK   2
+ #define LINK_FLAG_ARMED  1
+ #define LINK_FLAG_FAST   2
++#define LINK_FLAG_VERDICT 4
++#define LINK_FLAG_TOOK   8
++#define LINK_NUMBER_MASK 0xFFFFFFu
+ #define LINK_PENDING_MAX 16
+ 
+ #define GB_IO_SB_INDEX 0x01
+@@ -56,6 +72,7 @@ struct link_pending
+ {
+     uint64_t tick;
+     uint8_t type, sb, flags;
++    uint32_t number;
+ };
+ 
+ static struct
+@@ -92,6 +109,15 @@ static struct
+     bool clock_ready, clock_fast;
+     uint64_t clock_at;
+     uint8_t clock_sb;
++    /* Whether that clock came with a verdict: then clock_ready is set only
++       if the clocker took this console's byte, and the transfer starts at
++       the stamp whatever this console thinks of it then. */
++    bool clock_verdict;
++    /* Transfers that took place on this cable, as the last verdict sent or
++       followed counted them, and whether there was one since the cable
++       last changed. */
++    uint32_t transfer_number;
++    bool number_synced;
+     /* ... and taken: its bits shifted in over the transfer's length. */
+     bool slave_active;
+     unsigned slave_bits;
+@@ -135,7 +161,11 @@ static void forget_peer(void)
+     link.peer_armed = false;
+     link.published = false;
+     link.clock_ready = false;
++    link.clock_verdict = false;
+     link.pending_count = 0;
++    /* A new cable: its transfers are counted afresh. */
++    link.transfer_number = 0;
++    link.number_synced = false;
+ }
+ 
+ static void read_membership(void)
+@@ -146,7 +176,7 @@ static void read_membership(void)
+     forget_peer();
+ }
+ 
+-static void wire(uint8_t type, uint8_t sb, uint8_t flags)
++static void wire(uint8_t type, uint8_t sb, uint8_t flags, uint8_t taken, uint32_t number)
+ {
+     uint8_t msg[LINK_MSG_SIZE] = {0};
+     uint64_t stamp = max_u64(max_u64(link.now + horizon(), link.promise), link.last_stamp);
+@@ -154,6 +184,10 @@ static void wire(uint8_t type, uint8_t sb, uint8_t flags)
+     msg[1] = (uint8_t)(link.index >= 0 ? link.index : 0);
+     msg[2] = sb;
+     msg[3] = flags;
++    msg[4] = taken;
++    msg[5] = (uint8_t)(number & 0xFF);
++    msg[6] = (uint8_t)((number >> 8) & 0xFF);
++    msg[7] = (uint8_t)((number >> 16) & 0xFF);
+     link.last_stamp = stamp;
+     link.iface.send_msg(link.handle, stamp, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+ }
+@@ -182,7 +216,7 @@ static void publish_state(void)
+     link.last_sb = out;
+     link.last_flags = flags;
+     link.published = true;
+-    wire(LINK_MSG_STATE, out, flags);
++    wire(LINK_MSG_STATE, out, flags, 0, 0);
+ }
+ 
+ static void received(uint64_t tick, const uint8_t *data, size_t len)
+@@ -202,6 +236,7 @@ static void received(uint64_t tick, const uint8_t *data, size_t len)
+     msg->type = data[0];
+     msg->sb = data[2];
+     msg->flags = data[3];
++    msg->number = (uint32_t)data[5] | ((uint32_t)data[6] << 8) | ((uint32_t)data[7] << 16);
+ }
+ 
+ static void drain(void)
+@@ -235,6 +270,27 @@ static void advance(uint64_t local, uint64_t frame_end, bool frame_end_publish)
+     drain();
+ }
+ 
++static void desync(uint32_t number)
++{
++    link.log(RETRO_LOG_WARN, "Link cable: desync at transfer %u\n", (unsigned)number);
++}
++
++/* The clocker's verdict on a transfer: the count is checked against this
++   console's, and the transfer is shifted in at the stamp exactly when the
++   clocker took this console's byte, never otherwise. */
++static void follow_verdict(const struct link_pending *msg)
++{
++    bool took = (msg->flags & LINK_FLAG_TOOK) != 0;
++    uint32_t expected = took ? ((link.transfer_number + 1) & LINK_NUMBER_MASK) : link.transfer_number;
++    if (link.number_synced && msg->number != expected) {
++        desync(msg->number);
++    }
++    link.transfer_number = msg->number;
++    link.number_synced = true;
++    link.clock_ready = took;
++    link.clock_verdict = true;
++}
++
+ static void transfer_done(void)
+ {
+     link.published = false;
+@@ -255,15 +311,29 @@ static void due(void)
+         else if (msg.type == LINK_MSG_CLOCK) {
+             link.last_clock = msg.tick;
+             link.clock_seen = true;
+-            link.clock_ready = true;
++            if (msg.flags & LINK_FLAG_VERDICT) {
++                follow_verdict(&msg);
++            }
++            else {
++                link.clock_ready = true;
++                link.clock_verdict = false;
++            }
+             link.clock_at = msg.tick;
+             link.clock_sb = msg.sb;
+             link.clock_fast = (msg.flags & LINK_FLAG_FAST) != 0;
+         }
+     }
+ 
+-    /* A peer's clock: taken if this console is armed on the external clock
+-       within the transfer's length, else dropped. */
++    /* A peer's clock. With a verdict that took this console's byte: taken at
++       its stamp; not armed on the external clock then, the two ends
++       disagree, and it is dropped rather than shifted into whatever the game
++       arms next. Without a verdict: taken if this console is armed within
++       the transfer's length, else dropped. */
++    if (link.clock_ready && link.clock_verdict && link.now >= link.clock_at &&
++        ((link.io[GB_IO_SC_INDEX] & 0x81) != 0x80 || busy())) {
++        link.clock_ready = false;
++        desync(link.transfer_number);
++    }
+     if (link.clock_ready && link.now >= link.clock_at && !busy()) {
+         uint64_t length = link.clock_fast ? LINK_XFER_FAST : LINK_XFER_NORMAL;
+         sc = link.io[GB_IO_SC_INDEX];
+@@ -297,7 +367,8 @@ static void due(void)
+    starts it (SC written with 0x81), the others are its next bits. */
+ static void serial_bit_start(GB_gameboy_t *gb, bool bit_to_send)
+ {
+-    uint8_t sc;
++    uint8_t sc, flags;
++    bool took;
+     (void)gb;
+     (void)bit_to_send;
+     if (link.master_active) {
+@@ -314,9 +385,20 @@ static void serial_bit_start(GB_gameboy_t *gb, bool bit_to_send)
+     link.fast_seen = GB_is_cgb(link.gb) && (sc & 0x02);
+     link.last_clock = link.now;
+     link.clock_seen = true;
+-    wire(LINK_MSG_CLOCK, link.io[GB_IO_SB_INDEX], link.fast_seen ? LINK_FLAG_FAST : 0);
+-    /* What the other end had in its register: an open line reads 0xFF. */
+-    link.master_in = link.peer_armed ? link.peer_sb : 0xFF;
++    /* The verdict, decided here once and sent with the clock: whether the
++       peer counts as armed, and the byte taken from it (an open line reads
++       0xFF). The peer follows it rather than deciding for itself a horizon
++       later. A byte taken is consumed: the peer says it is armed again once
++       it re-arms. */
++    took = link.peer_armed;
++    link.master_in = took ? link.peer_sb : 0xFF;
++    flags = LINK_FLAG_VERDICT | (took ? LINK_FLAG_TOOK : 0) | (link.fast_seen ? LINK_FLAG_FAST : 0);
++    if (took) {
++        link.transfer_number = (link.transfer_number + 1) & LINK_NUMBER_MASK;
++        link.peer_armed = false;
++    }
++    link.number_synced = true;
++    wire(LINK_MSG_CLOCK, link.io[GB_IO_SB_INDEX], flags, link.master_in, link.transfer_number);
+     publish_state();
+ }
+ 
+-- 
+2.53.0
+
