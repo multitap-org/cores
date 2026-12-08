@@ -1,0 +1,109 @@
+From 2ce26922e4e8dff4108c02865f6f5ded0b13d0e8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9s?= <andres-asm@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:02:23 -0500
+Subject: [PATCH] libretro: a peer with its serial port off gives 0x00
+
+A Game Boy that is on the cable but has its serial port off (SC bit 7
+clear) holds its line low, so the clocking end reads 0x00 (SameBoy's
+own GB_serial_get_data_bit). Only a missing peer is an open line, 0xFF.
+STATE gains byte 3 bit 4, OFF; a driver that never sends it reads as
+0xFF, as before. Hamster Paradise's race takes 0xFF for "cable not
+connected".
+---
+ libretro/link_sio.c | 25 +++++++++++++++++++------
+ 1 file changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/libretro/link_sio.c b/libretro/link_sio.c
+index 897effc..425289b 100644
+--- a/libretro/link_sio.c
++++ b/libretro/link_sio.c
+@@ -5,11 +5,16 @@
+  * own cycle unit (GB_run returns 8 MHz units). Every message is 8 bytes,
+  * broadcast, stamped at the sender's promise:
+  *   STATE (1): byte 2 = SB if ARMED else 0xFF, byte 3 bit 0 = ARMED
+- *              (SC bit 7 set and no transfer running). Sent on change.
++ *              (SC bit 7 set and no transfer running), byte 3 bit 4 = OFF
++ *              (SC bit 7 clear). Sent on change.
+  *   CLOCK (2): byte 2 = the byte the clocking end shifts out, byte 3 bit 1 =
+  *              FAST (the Game Boy Color's 262144 Hz rate).
+  * The end on the internal clock sends CLOCK as its transfer starts and shifts
+- * in the byte of the peer's last STATE.
++ * in the byte of the peer's last STATE. A peer that is there but not armed
++ * gives 0x00 when its serial port is OFF (a Game Boy not shifting holds its
++ * line low, SameBoy's own model) and 0xFF otherwise (it clocks a transfer of
++ * its own); only a missing peer is an open line, 0xFF. A driver that never
++ * sends OFF reads as 0xFF, as before.
+  *
+  * ONE VERDICT PER TRANSFER. Whether a transfer took place is decided once, by
+  * the clocking end, out of the last STATE it heard, and rides in CLOCK's
+@@ -19,7 +24,7 @@
+  * ahead for good). The layout Gambatte Link and mGBA Link use too:
+  *   byte 3 bit 2  VERDICT, the clock carries one
+  *   byte 3 bit 3  TOOK, the clocker counted the peer as armed
+- *   byte 4        the byte taken from the peer (0xFF if none)
++ *   byte 4        the byte taken from the peer (0x00/0xFF if none, above)
+  *   bytes 5-7     transfers that took place, little-endian, 24 bits
+  * A CLOCK without a verdict (a driver that sends none) is taken if the peer
+  * is ARMED within the transfer's length (8192 ticks, 256 when FAST) of its
+@@ -62,6 +67,7 @@
+ #define LINK_FLAG_FAST   2
+ #define LINK_FLAG_VERDICT 4
+ #define LINK_FLAG_TOOK   8
++#define LINK_FLAG_OFF    16
+ #define LINK_NUMBER_MASK 0xFFFFFFu
+ #define LINK_PENDING_MAX 16
+ 
+@@ -93,6 +99,7 @@ static struct
+     /* The peer's serial register, from its last STATE that has landed. */
+     uint8_t peer_sb;
+     bool peer_armed;
++    bool peer_off;               /* its serial port is off: it gives 0 bits */
+     /* What this console last said, so a game polling SC doesn't flood the wire. */
+     uint8_t last_sb, last_flags;
+     bool published;
+@@ -159,6 +166,7 @@ static void forget_peer(void)
+ {
+     link.peer_sb = 0xFF;
+     link.peer_armed = false;
++    link.peer_off = false;
+     link.published = false;
+     link.clock_ready = false;
+     link.clock_verdict = false;
+@@ -209,6 +217,9 @@ static void publish_state(void)
+     if ((sc & 0x80) && !(sc & 0x01) && !busy()) {
+         flags |= LINK_FLAG_ARMED;
+     }
++    if (!(sc & 0x80)) {
++        flags |= LINK_FLAG_OFF;
++    }
+     out = (flags & LINK_FLAG_ARMED) ? link.io[GB_IO_SB_INDEX] : 0xFF;
+     if (link.published && out == link.last_sb && flags == link.last_flags) {
+         return;
+@@ -307,6 +318,7 @@ static void due(void)
+         if (msg.type == LINK_MSG_STATE) {
+             link.peer_sb = msg.sb;
+             link.peer_armed = (msg.flags & LINK_FLAG_ARMED) != 0;
++            link.peer_off = (msg.flags & LINK_FLAG_OFF) != 0;
+         }
+         else if (msg.type == LINK_MSG_CLOCK) {
+             link.last_clock = msg.tick;
+@@ -386,12 +398,13 @@ static void serial_bit_start(GB_gameboy_t *gb, bool bit_to_send)
+     link.last_clock = link.now;
+     link.clock_seen = true;
+     /* The verdict, decided here once and sent with the clock: whether the
+-       peer counts as armed, and the byte taken from it (an open line reads
+-       0xFF). The peer follows it rather than deciding for itself a horizon
++       peer counts as armed, and the byte taken from it. Not armed, the
++       peer still drives the line: 0x00 with its port off, 0xFF while it
++       clocks a transfer of its own. The peer follows it rather than deciding for itself a horizon
+        later. A byte taken is consumed: the peer says it is armed again once
+        it re-arms. */
+     took = link.peer_armed;
+-    link.master_in = took ? link.peer_sb : 0xFF;
++    link.master_in = took ? link.peer_sb : (link.peer_off ? 0x00 : 0xFF);
+     flags = LINK_FLAG_VERDICT | (took ? LINK_FLAG_TOOK : 0) | (link.fast_seen ? LINK_FLAG_FAST : 0);
+     if (took) {
+         link.transfer_number = (link.transfer_number + 1) & LINK_NUMBER_MASK;
+-- 
+2.53.0
+
