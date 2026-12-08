@@ -1,0 +1,161 @@
+From 770925aad1389f4dbf92c4d0de213ac4d33e18b6 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Tue, 8 Dec 2026 11:27:20 -0500
+Subject: [PATCH] libretro: a link cable peer with its serial port off gives
+ 0x00
+
+A Game Boy that is on the cable but has its serial port off (SC bit 7
+clear) holds its line low, so the clocking end reads 0x00 (SameBoy's
+GB_serial_get_data_bit); only a missing peer is an open line, 0xFF.
+LS_STATE gains byte 3 bit 4, OFF, as in Multitap's SameBoy Link and
+mGBA Link; a driver that never sends it reads as 0xFF. The savestate
+record keeps its size: OFF rides in the ARMED byte's bit 1.
+---
+ libgambatte/libretro/link_serial.cpp | 30 +++++++++++++++++++++-------
+ libgambatte/libretro/link_serial.h   | 11 ++++++++--
+ 2 files changed, 32 insertions(+), 9 deletions(-)
+
+diff --git a/libgambatte/libretro/link_serial.cpp b/libgambatte/libretro/link_serial.cpp
+index f05e0d2..a450aa2 100644
+--- a/libgambatte/libretro/link_serial.cpp
++++ b/libgambatte/libretro/link_serial.cpp
+@@ -53,7 +53,10 @@ enum
+ 	/* LS_CLOCK only: the clock carries the clocker's verdict (see
+ 	 * link_serial.h), and the verdict is that the peer's byte was taken. */
+ 	LS_FLAG_VERDICT = 4,
+-	LS_FLAG_TOOK = 8
++	LS_FLAG_TOOK = 8,
++	/* The serial port is off (SC bit 7 clear): the machine holds the line
++	 * low, and a clocker reads 0x00 from it. */
++	LS_FLAG_OFF = 16
+ };
+ 
+ #define LS_NUMBER_MASK 0xFFFFFFu
+@@ -72,6 +75,7 @@ LinkSerial::LinkSerial()
+ 	, clockSeen_(false)
+ 	, peerSb_(0xFF)
+ 	, peerArmed_(false)
++	, peerOff_(false)
+ 	, lastSb_(0)
+ 	, lastFlags_(0)
+ 	, published_(false)
+@@ -211,6 +215,10 @@ void LinkSerial::publish(unsigned char sb, unsigned char sc)
+ 	 * that is what LS_CLOCK carries. */
+ 	if ((sc & 0x80) && !busy_)
+ 		flags |= LS_FLAG_ARMED;
++	/* Off only when the port is: in a transfer (busy_, which publishes with
++	 * SC 0) the machine drives the line itself. */
++	if (!(sc & 0x80) && !busy_)
++		flags |= LS_FLAG_OFF;
+ 
+ 	out = (flags & LS_FLAG_ARMED) ? sb : 0xFF;
+ 
+@@ -257,6 +265,7 @@ void LinkSerial::apply(const Pending &msg)
+ 	case LS_STATE:
+ 		peerSb_ = msg.sb;
+ 		peerArmed_ = (msg.flags & LS_FLAG_ARMED) != 0;
++		peerOff_ = (msg.flags & LS_FLAG_OFF) != 0;
+ 		break;
+ 	case LS_CLOCK:
+ 		clocked(msg.tick);
+@@ -354,6 +363,7 @@ void LinkSerial::membership()
+ 	 * with the count the change left. */
+ 	peerSb_ = 0xFF;
+ 	peerArmed_ = false;
++	peerOff_ = false;
+ 	published_ = false;
+ 	clockReady_ = false;
+ 	pendingCount_ = 0;
+@@ -423,7 +433,8 @@ void LinkSerial::saveState(LinkStateOut &out) const
+ 	out.u64(lastClock_);
+ 	out.u8(clockSeen_);
+ 	out.u8(peerSb_);
+-	out.u8(peerArmed_);
++	/* OFF rides in the ARMED byte's bit 1: the record keeps its size. */
++	out.u8((peerArmed_ ? 1 : 0) | (peerOff_ ? 2 : 0));
+ 	out.u8(lastSb_);
+ 	out.u8(lastFlags_);
+ 	out.u8(published_);
+@@ -461,7 +472,11 @@ void LinkSerial::loadState(LinkStateIn &in)
+ 	lastClock_ = in.u64();
+ 	clockSeen_ = in.u8() != 0;
+ 	peerSb_ = in.u8();
+-	peerArmed_ = in.u8() != 0;
++	{
++		unsigned char peer = in.u8();
++		peerArmed_ = (peer & 1) != 0;
++		peerOff_ = (peer & 2) != 0;
++	}
+ 	lastSb_ = in.u8();
+ 	lastFlags_ = in.u8();
+ 	published_ = in.u8() != 0;
+@@ -495,6 +510,7 @@ void LinkSerial::forget()
+ 	reset();
+ 	peerSb_ = 0xFF;
+ 	peerArmed_ = false;
++	peerOff_ = false;
+ 	clockReady_ = false;
+ 	clockVerdict_ = false;
+ 	pendingCount_ = 0;
+@@ -581,7 +597,7 @@ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ 	 * rather than deciding for itself a horizon later. A byte taken is
+ 	 * consumed: the peer says it is armed again once it re-arms. */
+ 	bool took = peerArmed_;
+-	unsigned char taken = took ? peerSb_ : 0xFF;
++	unsigned char taken = took ? peerSb_ : (peerOff_ ? 0x00 : 0xFF);
+ 	unsigned char flags = LS_FLAG_VERDICT | (took ? LS_FLAG_TOOK : 0)
+ 		| (fastCgb ? LS_FLAG_FAST : 0);
+ 
+@@ -611,8 +627,8 @@ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ 	published_ = false;
+ 	publish(0xFF, 0);
+ 
+-	/* What the other end had in its register. An unarmed peer reads back as the
+-	 * 0xFF of an open line, which is what a Game Boy clocking a cable with
+-	 * nothing listening on it gets, and what the game is written to expect. */
++	/* What the other end had in its register. An unarmed peer reads back as
++	 * 0x00 with its port off (its line held low) and as 0xFF while it clocks a
++	 * transfer of its own; no peer at all is the 0xFF of an open line. */
+ 	return taken;
+ }
+diff --git a/libgambatte/libretro/link_serial.h b/libgambatte/libretro/link_serial.h
+index 3036f90..e58564b 100644
+--- a/libgambatte/libretro/link_serial.h
++++ b/libgambatte/libretro/link_serial.h
+@@ -47,7 +47,7 @@
+  *
+  * ONE VERDICT PER TRANSFER. Whether a transfer took place is decided once, by
+  * the clocking end, out of the last state it heard: the peer was armed and its
+- * byte was taken, or it was not and the clocker read 0xFF. That verdict rides
++ * byte was taken, or it was not and the clocker read 0x00 or 0xFF (below). That verdict rides
+  * in LS_CLOCK's spare bytes with a count of the transfers that took place, and
+  * the peer follows it at the clock's stamp instead of asking whether it is
+  * armed itself. Asked separately, the two ends answer from moments a horizon
+@@ -56,9 +56,15 @@
+  *
+  *    byte 3 bit 2  VERDICT, the clock carries one
+  *    byte 3 bit 3  TOOK, the clocker counted the peer as armed
+- *    byte 4        the byte taken from the peer (0xFF if none)
++ *    byte 4        the byte taken from the peer (0x00/0xFF if none)
+  *    bytes 5-7     transfers that took place, little-endian, 24 bits
+  *
++ * A peer that is there but not armed still drives the line: a Game Boy whose
++ * serial port is off (SC bit 7 clear) holds it low and gives 0x00, one in a
++ * transfer of its own gives 0xFF, and only a missing peer is an open line,
++ * 0xFF. LS_STATE says OFF in byte 3 bit 4; a driver that never sends it reads
++ * as 0xFF.
++ *
+  * A clock without a verdict, from a driver that sends none, is still taken if
+  * the machine is armed within a transfer's length of its stamp. A count out of
+  * step is logged as "Link cable: desync at transfer N".
+@@ -169,6 +175,7 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 		 * this machine's clock has reached. */
+ 		unsigned char peerSb_;
+ 		bool peerArmed_;
++		bool peerOff_;     /* its serial port is off: it gives 0 bits */
+ 
+ 		/* What this machine last told the bus, so a game polling its own serial
+ 		 * registers in a loop does not flood the wire with identical states. */
+-- 
+2.53.0
+
