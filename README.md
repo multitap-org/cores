@@ -41,6 +41,41 @@ before building and part of the source archive).
   Android with the NDK (API 28, 16 KB pages), the web with emsdk (the version
   piccolo's web build pins).
 
+## Pins
+
+Each core is pinned to one upstream commit, and the pin moves on a schedule,
+not with every upstream push (Andrés, 2026-12-08). Fewer versions in the wild
+means netplay peers are more likely to be on the same build.
+
+- At most one bump a week per core. Pin the newest release tag if upstream
+  made one; otherwise the newest default-branch commit whose upstream CI
+  passed.
+- Off-cycle bumps only for a reason worth naming (a fix we need, a crash, a
+  security issue); the commit message says which.
+- No bump when nothing relevant changed.
+- `commit=` is always the full hash. One commit per core per bump, so each
+  one is easy to revert.
+- `tag=` takes one of the forms already in use: the release tag (`0.10.5`,
+  `v1.0.5`), `version-hash` (`115-b51612a`), or the bare short hash when
+  upstream has no versions (`a50d5ac`).
+
+The weekly check (`.github/workflows/pin-check.yml`, Mondays, or by hand)
+runs `scripts/pin-check.sh`. For each core on GitHub it finds what the rule
+would pin and, when that is newer, opens or updates one PR on `pin/<core>`
+that changes only `tag=` and `commit=`. The PR has the compare link, the
+commits, upstream's CI result and a warning when the core carries patches.
+A core pinned to a release tag only moves to a newer release. Upstream CI
+counts as passed when a check succeeded and none failed or is pending
+(libretro's Crowdin job, `create_intl_file`, is ignored). A head that failed
+is passed over for the newest commit that passed, up to 10 back; a head with
+no CI at all is taken as it is, and the PR says so. Cores elsewhere (dosbox-pure, on
+Codeberg) are listed in the job summary and bumped by hand. The PRs are
+merged by hand, never automatically. To see what it would propose today:
+
+```sh
+scripts/pin-check.sh --dry-run [<core>...]
+```
+
 ## Our changes to the cores
 
 Each core is built from its upstream repository at the commit pinned in
