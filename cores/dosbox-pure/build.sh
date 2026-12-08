@@ -14,6 +14,16 @@
 # build-core.sh strips with the target's afterwards.
 set -eu
 
+# The web: a static archive piccolo links into its wasm (the Makefile has
+# no emscripten platform; its static linking with our name for the
+# archive). No dynarec: there's no code generator for wasm.
+if [ "$PLATFORM" = web ]; then
+    make STATIC_LINKING=1 OUTNAME=dosbox_pure_libretro_emscripten.a CXX="$CXX" AR="$AR" \
+        MAKE_CPUFLAGS="-DDISABLE_DYNAREC=1" STRIPCMD=true -j"$JOBS"
+    cp dosbox_pure_libretro_emscripten.a "$OUT"
+    exit 0
+fi
+
 cpuflags=""
 case "$PLATFORM" in
     windows)

@@ -162,7 +162,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        core: [sameboy, snes9x, piccobots, gearboy, gearsystem, geargrafx, gearlynx]
+        core: [sameboy, snes9x, piccobots, gearboy, gearsystem, geargrafx, gearlynx, beetle-pce, beetle-wswan, beetle-ngp, beetle-vb, dosbox-pure]
     runs-on: ubuntu-24.04
     env:
       EMSDK_VERSION: 6.0.13   # piccolo's web build (.github/workflows/web.yml)
