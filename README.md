@@ -11,7 +11,11 @@ before building and part of the source archive).
   (`main`: listed by default; `legacy`: older versions of a core, and
   `experimental`: unsupported or not fully working in piccolo, both hidden
   until the user ticks OLDER VERSIONS / EXPERIMENTAL in TOOLS > CORES), build
-  tools, smoke-test content.
+  tools, smoke-test content, `web` (the core has a web build: piccolo's Play
+  builds every such core from this repository's main, no change to piccolo
+  needed; the value is the touch gamepad its page shows, `gb` or `snes`) and
+  `web_text` (optional: a key of Play's strings for the core's line on the
+  start page instead of its systems).
 - `cores/<core>/*.patch`: our changes to the core (Multitap's API additions,
   `libretro_extensions.h` from host-libretro), applied in name order.
 - `cores/<core>/build.sh`: how the core is built (the toolchain comes from
@@ -27,7 +31,8 @@ before building and part of the source archive).
   frames of our own test content (`smoke/`); on Android it checks arm64 and
   16 KB page alignment.
 - `scripts/make-release.sh`: turns the CI's builds into a GitHub Release
-  (deterministic zips, the sources, `manifest.cfg` with sizes and SHA-256).
+  (deterministic zips, the sources, `manifest.cfg` with sizes and SHA-256),
+  keeping the latest release's files for the cores the run didn't build.
 - `tools/index_sign.cpp`: keygen / sign / verify for the downloader's indexes
   (Monocypher EdDSA, the same Monocypher piccolo verifies with). The server's
   publisher (private repo) pulls the latest release, checks it, writes one
@@ -40,6 +45,48 @@ before building and part of the source archive).
   freedesktop 25.08 Flatpak SDK (x86_64, aarch64), Windows with MSYS2 UCRT64,
   Android with the NDK (API 28, 16 KB pages), the web with emsdk (the version
   piccolo's web build pins).
+- Only the cores that changed are built (`scripts/changed-cores.sh`): a
+  change under `cores/<core>/` builds that core on every platform; a change
+  to what every build shares (`scripts/`, `deps/`, `smoke/`, the workflow), a
+  removed core or a run started by hand builds them all; the README, the
+  keys and the pin check build nothing. On main the release takes the cores
+  this run didn't build from the latest release, unchanged, so each release
+  still lists every core.
+
+## Pins
+
+Each core is pinned to one upstream commit, and the pin moves on a schedule,
+not with every upstream push (Andrés, 2026-12-08). Fewer versions in the wild
+means netplay peers are more likely to be on the same build.
+
+- At most one bump a week per core. Pin the newest release tag if upstream
+  made one; otherwise the newest default-branch commit whose upstream CI
+  passed.
+- Off-cycle bumps only for a reason worth naming (a fix we need, a crash, a
+  security issue); the commit message says which.
+- No bump when nothing relevant changed.
+- `commit=` is always the full hash. One commit per core per bump, so each
+  one is easy to revert.
+- `tag=` takes one of the forms already in use: the release tag (`0.10.5`,
+  `v1.0.5`), `version-hash` (`115-b51612a`), or the bare short hash when
+  upstream has no versions (`a50d5ac`).
+
+The weekly check (`.github/workflows/pin-check.yml`, Mondays, or by hand)
+runs `scripts/pin-check.sh`. For each core on GitHub it finds what the rule
+would pin and, when that is newer, opens or updates one PR on `pin/<core>`
+that changes only `tag=` and `commit=`. The PR has the compare link, the
+commits, upstream's CI result and a warning when the core carries patches.
+A core pinned to a release tag only moves to a newer release. Upstream CI
+counts as passed when a check succeeded and none failed or is pending
+(libretro's Crowdin job, `create_intl_file`, is ignored). A head that failed
+is passed over for the newest commit that passed, up to 10 back; a head with
+no CI at all is taken as it is, and the PR says so. Cores elsewhere (dosbox-pure, on
+Codeberg) are listed in the job summary and bumped by hand. The PRs are
+merged by hand, never automatically. To see what it would propose today:
+
+```sh
+scripts/pin-check.sh --dry-run [<core>...]
+```
 
 ## Our changes to the cores
 
@@ -53,6 +100,8 @@ here. A new or changed patch updates this section in the same commit.
 |------|--------------|--------------------------|
 | bsnes | `multitap-run-ahead.patch` | bsnes's own run-ahead ("Internal Run-Ahead") is driven by the frontend instead of a core option, so piccolo's one RUN-AHEAD setting covers bsnes too. The patch adds `libretro_extensions.h` (Multitap's private environment calls, from host-libretro). In `retro_init`, bsnes announces it can do up to 4 frames (`RETRO_ENVIRONMENT_EXT_SET_RUN_AHEAD`). In each `retro_run`, it asks how many frames to run ahead (`RETRO_ENVIRONMENT_EXT_GET_RUN_AHEAD`). The core option is removed. In a frontend that doesn't know the calls (RetroArch, ...), they return false, and with the option gone this bsnes build runs there without run-ahead. bsnes's own rules are unchanged: no run-ahead while fast-forwarding. |
 | gambatte-link | `01`-`30-pr292-*.patch`, `31-multitap-link-verdict.patch` and `32-multitap-link-idle-peer.patch` (an experimental core of its own, Gambatte Link, at the same pin as Gambatte; work in progress; 32: a peer with its serial port off gives 0x00, only a missing one 0xFF) | The Game Boy link cable and the Game Boy Color's infrared port over the frontend's link bus: the experimental link interface (`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`, env 109) of RetroArch pull request #20167, still a draft upstream. `01`-`30` are libretro/gambatte-libretro pull request #292 by Davey-Hughes (with Ryan McClelland's serial and infrared commits), one patch per commit, rebased onto our pin unchanged: the cable as protocol `gb-sio` (which that pull request defines), the infrared port, the calendar-time interface for the RTC, and save-state fixes that make two machines save the same bytes (needed for linked states and rollback). Both ports attach when the core option Game Link Mode is Link Cable (infrared on a Game Boy Color, protocol `gbc-ir`); Not Connected stays the default. `31` is ours: the clocking console decides once whether each transfer took place (the peer counted as armed, the byte taken) and sends that verdict with a transfer count in the clock message's spare bytes; the peer follows it instead of deciding from its own timing, and a count out of step is logged as "Link cable: desync at transfer N". The byte layout is mGBA Link's; SameBoy Link sends no verdict yet, and its clocks are taken by the old rule (armed within a transfer's length), so all three share a cable. A frontend that doesn't answer env 109 gets Gambatte unchanged. Test content: `smoke/gb_link.asm`, run with host-libretro's `libretro_link_pair`. |
+| snes9x | `input-descriptors.patch` | snes9x described only the joypad (`SET_INPUT_DESCRIPTORS`: 12 buttons on 8 ports), so a frontend couldn't tell which parts of the SNES Mouse or the lightguns a game uses (piccolo's remapper would ask for a wheel the SNES Mouse doesn't have). The patch adds descriptors for every other device in `SET_CONTROLLER_INFO`, each under its own device id (subclass included) and only on the ports that offer it: Multitap (the tap's first pad, ports 1-2), SNES Mouse (X, Y, left, right; ports 1-2), Super Scope (aim, Fire, Cursor, Turbo, Pause, Aim Offscreen; port 2), Justifier (aim, Trigger, Start, Aim Offscreen, Offscreen Shot; port 2, the second gun on port 3) and M.A.C.S. Rifle (aim, Trigger; port 2). Descriptors only: input handling is unchanged, and frontends that look only at joypad descriptors (RetroArch) see the same list as before. Written in upstream's style, to be offered to libretro/snes9x. |
+| snes9x | `obsolete-core-options.patch` | Two core options do what the frontend should: Light Gun Mode (aim with touch instead of the light gun input) and Super Scope Reverse Trigger Buttons (swap Fire and Cursor, a remap). They move to a new OBSOLETE category, always shown, so they can still be checked if needed; nothing else changes (defaults, behavior, the crosshair and color options under Light Gun). Multitap-only, not for upstream. |
 
 Every other core is built from upstream as it is.
 
