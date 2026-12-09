@@ -11,7 +11,9 @@ before building and part of the source archive).
   (`main`: listed by default; `legacy`: older versions of a core, and
   `experimental`: unsupported or not fully working in piccolo, both hidden
   until the user ticks OLDER VERSIONS / EXPERIMENTAL in TOOLS > CORES), build
-  tools, smoke-test content, `web` (the core has a web build: piccolo's Play
+  tools, smoke-test content, `android_abis` (optional: the Android ABIs the
+  core builds for when it can't build for all three, space-separated),
+  `web` (the core has a web build: piccolo's Play
   builds every such core from this repository's main, no change to piccolo
   needed; the value is the touch gamepad its page shows, `gb` or `snes`) and
   `web_text` (optional: a key of Play's strings for the core's line on the
@@ -25,15 +27,18 @@ before building and part of the source archive).
   holds everything built and the build never goes to the network.
 - `cores/<core>/build.sh`: how the core is built (the toolchain comes from
   `scripts/toolchain.sh`).
-- `scripts/build-core.sh <core> <linux|windows|android|web>`: fetches the source at
-  the pinned commit, builds, writes `dist/<platform>/<core>_libretro.<ext>`,
+- `scripts/build-core.sh <core> <platform>`: platform `linux`, `windows`,
+  `android-arm64-v8a`, `android-armeabi-v7a`, `android-x86_64` (`android`
+  alone: arm64-v8a) or `web`. Fetches the source at the pinned commit, builds,
+  writes `dist/<platform>/<core>_libretro.<ext>` (`dist/android-<abi>/` for
+  Android),
   its `.sha256`, the core's license (`<file>-LICENSE`; core.cfg `license_file`,
   default `LICENSE`), and the exact source to `dist/source/`. `web`: a static
   archive (`.a`, Emscripten with `-pthread`) that piccolo's browser build links
   into its wasm (piccolo runs this from its `deps/cores`); not part of releases.
 - `scripts/smoke.sh <core> <platform>`: loads the core with host-libretro's
   `libretro_core_info` (the host piccolo uses; built from `deps/`) and runs 300
-  frames of our own test content (`smoke/`); on Android it checks arm64 and
+  frames of our own test content (`smoke/`); on Android it checks the ABI and
   16 KB page alignment.
 - `scripts/make-release.sh`: turns the CI's builds into a GitHub Release
   (deterministic zips, the sources, `manifest.cfg` with sizes and SHA-256),
@@ -48,7 +53,8 @@ before building and part of the source archive).
   `.sig` next to it). piccolo will carry it (plus a "next" key for rotation).
 - CI (`.github/workflows/build.yml`): piccolo's toolchains. Linux in the
   freedesktop 25.08 Flatpak SDK (x86_64, aarch64), Windows with MSYS2 UCRT64,
-  Android with the NDK (API 28, 16 KB pages), the web with emsdk (the version
+  Android with the NDK (API 28, 16 KB pages; arm64-v8a, armeabi-v7a and
+  x86_64, the ABIs piccolo's APK carries), the web with emsdk (the version
   piccolo's web build pins).
 - Only the cores that changed are built (`scripts/changed-cores.sh`): a
   change under `cores/<core>/` builds that core on every platform; a change
@@ -118,7 +124,7 @@ Locally (Linux):
 ```sh
 git clone --recursive https://github.com/multitap-org/cores.git
 scripts/build-core.sh sameboy linux && scripts/smoke.sh sameboy linux
-ANDROID_NDK_ROOT=~/Android/ndk/android-ndk-r30 scripts/build-core.sh sameboy android
+ANDROID_NDK_ROOT=~/Android/ndk/android-ndk-r30 scripts/build-core.sh sameboy android-arm64-v8a
 ```
 
 The scripts are MIT (LICENSE); every core keeps its own license.

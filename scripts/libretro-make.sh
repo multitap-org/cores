@@ -7,7 +7,7 @@
 # Our toolchain comes in through CC / CXX (Android's target flags live there,
 # toolchain.sh), LDFLAGS from the environment (these Makefiles append to it).
 # The Makefiles look at `uname` for the architecture; when cross compiling
-# for Android that's the build machine's, so IS_X86 is forced off.
+# for Android that's the build machine's, so IS_X86 comes from the ABI.
 
 libretro_make() {
     file=$1
@@ -18,7 +18,11 @@ libretro_make() {
     esac
     set -- platform="$make_platform" CC="${CC:-cc}" CXX="${CXX:-c++}"
     if [ "$PLATFORM" = android ]; then
-        set -- "$@" IS_X86=0 AR="$AR"
+        is_x86=0
+        if [ "$ANDROID_ABI" = x86_64 ]; then
+            is_x86=1
+        fi
+        set -- "$@" IS_X86="$is_x86" AR="$AR"
     fi
     make -f "$makefile" "$@" -j"$JOBS"
     cp "${file}_libretro.$LIB_EXT" "$OUT"

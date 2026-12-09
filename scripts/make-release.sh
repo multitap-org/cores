@@ -2,8 +2,10 @@
 # Turns the CI's build artifacts into the files of one GitHub Release:
 #   scripts/make-release.sh <artifacts folder> <output folder> [<previous release folder>]
 # The artifacts folder holds one folder per build, named <core>-<target>
-# (target: linux-x86_64, linux-aarch64, windows-x86_64, android-arm64-v8a),
-# each with that build's dist/ (<platform>/<library> and source/<tarball>).
+# (target: linux-x86_64, linux-aarch64, windows-x86_64, android-arm64-v8a,
+# android-armeabi-v7a, android-x86_64), each with that build's dist/
+# (<platform>/<library>, android-<abi>/<library> for Android, and
+# source/<tarball>).
 #
 # Output: per build a zip with the library inside
 # (<file>_libretro-<target>-<commit7>.zip; never reused, the commit is in the
@@ -47,7 +49,7 @@ for dir in "$artifacts"/*/; do
         *-web) continue ;;
     esac
     target=""
-    for t in linux-x86_64 linux-aarch64 windows-x86_64 android-arm64-v8a; do
+    for t in linux-x86_64 linux-aarch64 windows-x86_64 android-arm64-v8a android-armeabi-v7a android-x86_64; do
         case "$name" in
             *-"$t") target=$t ;;
         esac
@@ -66,9 +68,14 @@ for dir in "$artifacts"/*/; do
     short=$(echo "$commit" | cut -c 1-7)
     platform=${target%%-*}
     library_name="${file}_libretro.$(lib_ext "$platform")"
-    library="$dir$platform/$library_name"
+    # build-core.sh's folder: the platform, or android-<abi>.
+    case "$target" in
+        android-*) library_dir=$target ;;
+        *)         library_dir=$platform ;;
+    esac
+    library="$dir$library_dir/$library_name"
     source_name="$file-$commit.tar.gz"
-    [ -f "$library" ] || die "artifact $name has no $platform/$library_name"
+    [ -f "$library" ] || die "artifact $name has no $library_dir/$library_name"
     [ -f "$dir/source/$source_name" ] || die "artifact $name has no source/$source_name"
 
     # Same bytes for the same library: fixed timestamp, no extra attributes.
