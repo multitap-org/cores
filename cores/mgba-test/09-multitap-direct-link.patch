@@ -1,4 +1,4 @@
-From e0cfee3d0d66bf772642d45ab0bef4724346f42f Mon Sep 17 00:00:00 2001
+From 2b8dd62061293e1986c24db70c851d59149dfd89 Mon Sep 17 00:00:00 2001
 From: Multitap <cores@multitap.invalid>
 Date: Tue, 8 Dec 2026 23:01:52 -0500
 Subject: [PATCH] libretro: the Game Boy link cable over Multitap's direct link
@@ -115,7 +115,7 @@ index ffbb8e63f..628a35dd9 100644
  	return success;
 diff --git a/src/platform/libretro/link_direct_gb.c b/src/platform/libretro/link_direct_gb.c
 new file mode 100644
-index 000000000..dd5c5df40
+index 000000000..ff250661b
 --- /dev/null
 +++ b/src/platform/libretro/link_direct_gb.c
 @@ -0,0 +1,341 @@
@@ -389,11 +389,11 @@ index 000000000..dd5c5df40
 +	return value;
 +}
 +
-+bool GBDirectSIOAttach(struct GBDirectSIO* sio, retro_environment_t environ, struct mTiming* timing,
++bool GBDirectSIOAttach(struct GBDirectSIO* sio, retro_environment_t environCb, struct mTiming* timing,
 +                       uint64_t span, bool cgb) {
 +	memset(sio, 0, sizeof(*sio));
 +	sio->ext.protocol = "gb-sio";
-+	if (!environ(RETRO_ENVIRONMENT_EXT_GET_DIRECT_LINK, &sio->ext) || !sio->ext.yield || !sio->ext.frame) {
++	if (!environCb(RETRO_ENVIRONMENT_EXT_GET_DIRECT_LINK, &sio->ext) || !sio->ext.yield || !sio->ext.frame) {
 +		return false;
 +	}
 +	sio->d.init = _init;
@@ -462,7 +462,7 @@ index 000000000..dd5c5df40
 +}
 diff --git a/src/platform/libretro/link_direct_gb.h b/src/platform/libretro/link_direct_gb.h
 new file mode 100644
-index 000000000..b21ebe2f3
+index 000000000..0afcde60d
 --- /dev/null
 +++ b/src/platform/libretro/link_direct_gb.h
 @@ -0,0 +1,94 @@
@@ -552,7 +552,7 @@ index 000000000..b21ebe2f3
 +	unsigned pendingCount;
 +};
 +
-+bool GBDirectSIOAttach(struct GBDirectSIO* sio, retro_environment_t environ, struct mTiming* timing,
++bool GBDirectSIOAttach(struct GBDirectSIO* sio, retro_environment_t environCb, struct mTiming* timing,
 +                       uint64_t span, bool cgb);
 +void GBDirectSIORunFrame(struct GBDirectSIO* sio, struct mCore* core);
 +void GBDirectSIOReanchor(struct GBDirectSIO* sio);
