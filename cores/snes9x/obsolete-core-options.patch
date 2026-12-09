@@ -1,0 +1,58 @@
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 40c8366..58c4c84 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -826,9 +826,7 @@ static void update_variables(void)
+         {
+             size_t i;
+             struct retro_core_option_display option_display;
+-            char lightgun_keys[10][64] = {
+-                "snes9x_lightgun_mode",
+-                "snes9x_superscope_reverse_buttons",
++            char lightgun_keys[8][64] = {
+                 "snes9x_superscope_crosshair",
+                 "snes9x_superscope_color",
+                 "snes9x_justifier1_crosshair",
+@@ -841,7 +839,7 @@ static void update_variables(void)
+ 
+             option_display.visible = show_lightgun_settings;
+ 
+-            for (i = 0; i < 10; i++)
++            for (i = 0; i < 8; i++)
+             {
+                 option_display.key = lightgun_keys[i];
+                 environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index ea1aac0..6545c97 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -65,6 +65,11 @@ struct retro_core_option_v2_category option_cats_us[] = {
+       "Advanced Audio/Video Settings",
+       "Configure low-level video layer / GFX effect / audio channel parameters."
+    },
++   {
++      "obsolete",
++      "OBSOLETE",
++      "Settings the frontend handles (light gun from mouse or touch, button remapping). Kept to check them if needed."
++   },
+    { NULL, NULL, NULL },
+ };
+ 
+@@ -352,7 +357,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       "Mode",
+       "Use a mouse-controlled 'Light Gun' or 'Touchscreen' input.",
+       NULL,
+-      "lightgun",
++      "obsolete",
+       {
+          { "Lightgun",    "Light Gun" },
+          { "Touchscreen", NULL },
+@@ -366,7 +371,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       NULL,
+       "Swap the positions of the Super Scope 'Fire' and 'Cursor' buttons.",
+       NULL,
+-      "lightgun",
++      "obsolete",
+       {
+          { "disabled", NULL },
+          { "enabled",  NULL },

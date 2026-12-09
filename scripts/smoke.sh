@@ -90,15 +90,25 @@ frames=300
 if [ "$smoke" = load ]; then
     frames=0
 fi
-if ! "$core_info" --frames "$frames" --system "$run_dir/system" --save "$run_dir/save" \
-        "$lib" $content > "$log" 2>&1; then
-    cat "$log"
-    die "libretro_core_info failed for $lib"
-fi
+status=0
+"$core_info" --frames "$frames" --system "$run_dir/system" --save "$run_dir/save" \
+    "$lib" $content > "$log" 2>&1 || status=$?
 if [ "$frames" -eq 0 ]; then
-    grep -q 'No content given' "$log" || { cat "$log"; die "$lib: unexpected load result"; }
+    # Loaded and inited: either it wants content and got none, or it starts
+    # without content (SET_SUPPORT_NO_GAME) but needs a BIOS for that
+    # (Gearcoleco, Geartowns) and its retro_load_game fails.
+    if [ "$status" -eq 0 ]; then
+        grep -q 'No content given' "$log" || { cat "$log"; die "$lib: unexpected load result"; }
+    else
+        { grep -q 'Starting core without content' "$log" && grep -q 'retro_load_game failed' "$log"; } ||
+            { cat "$log"; die "libretro_core_info failed for $lib"; }
+    fi
     echo "ok: $lib (loaded, no test content)"
     exit 0
+fi
+if [ "$status" -ne 0 ]; then
+    cat "$log"
+    die "libretro_core_info failed for $lib"
 fi
 summary=$(grep 'Ran [0-9]* frames' "$log" || true)
 echo "$summary"

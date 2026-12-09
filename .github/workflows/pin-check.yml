@@ -1,0 +1,52 @@
+# Every Monday, proposes pin bumps (README, "Pins"): scripts/pin-check.sh
+# opens or updates one PR per core on branch pin/<core>. Andrés merges them by
+# hand. The job summary lists every core, with why it was or wasn't bumped.
+#
+# PRs opened with the default GITHUB_TOKEN don't start other workflows, so
+# build.yml would never build them. With the GitHub App below (variable
+# PIN_APP_ID, secret PIN_APP_PRIVATE_KEY) its token pushes and opens the PRs,
+# and build.yml runs on them as on any PR. Without the App, the job falls back
+# to GITHUB_TOKEN: the PRs still appear, and closing and reopening one starts
+# the build by hand.
+name: Pin check
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: pin-check
+
+jobs:
+  pin-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: App token
+        id: app
+        if: vars.PIN_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.PIN_APP_ID }}
+          private-key: ${{ secrets.PIN_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+
+      - name: Propose bumps
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          git config user.name "multitap pin check"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -z "${{ steps.app.outputs.token }}" ]; then
+            echo "No PIN_APP_ID: PRs opened with GITHUB_TOKEN won't start build.yml (close and reopen one to build it)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          scripts/pin-check.sh
