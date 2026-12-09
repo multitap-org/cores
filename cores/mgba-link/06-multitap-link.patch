@@ -1,0 +1,2717 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Tue, 8 Dec 2026 06:24:50 -0500
+Subject: [PATCH 6/6] libretro: the link cable over the frontend's link bus
+ (gba-sio, gb-sio)
+
+The experimental link interface of RetroArch pull request #20167
+(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, env 109, interface version 1):
+each core instance is one console, and the frontend's bus joins them.
+
+- link_port.{c,h}: the port's clock (mGBA's cycle counter), the
+  frame-start advance, an advance at every grant, the frame-end publish,
+  and messages applied at their landing tick. While attached, every
+  retro_run covers one video frame's worth of cycles and shows the last
+  video frame finished in it.
+- link_gba.{c,h}: "gba-sio", multiplayer (up to 4 consoles) and normal
+  8/32-bit mode. The payloads are those of RetroXR/mgba's
+  src/platform/libretro/sio_netlink.c (Ryan McClelland, MPL-2.0), which
+  defined the id; the timing is rewritten for version 1.
+- link_gb.{c,h}: "gb-sio" as PROTOCOLS.md defines it (Gambatte's), the
+  same exchange as Multitap's SameBoy driver.
+- libretro_link.h: that pull request's part of libretro.h (MIT).
+
+Both ends of a transfer follow one verdict, the clocking console's, and
+never their own timing: its START (gba-sio) or CLOCK (gb-sio) says which
+peers it counted as ready and what it took from them, in fields the
+original payloads leave at 0 and in a new gba-sio kind, XFER_VERDICT (8).
+Every transfer carries a running number on both sides, and one out of step
+is logged as "Link cable: desync at transfer N". A peer that sends no
+verdict (RetroXR's driver, Gambatte) is handled as before.
+
+A frontend that doesn't answer env 109 gets mGBA unchanged.
+---
+ src/platform/libretro/libretro.c      | 117 +++-
+ src/platform/libretro/libretro_link.h | 924 ++++++++++++++++++++++++++
+ src/platform/libretro/link_gb.c       | 280 ++++++++
+ src/platform/libretro/link_gb.h       |  76 +++
+ src/platform/libretro/link_gba.c      | 686 +++++++++++++++++++
+ src/platform/libretro/link_gba.h      | 101 +++
+ src/platform/libretro/link_port.c     | 253 +++++++
+ src/platform/libretro/link_port.h     | 126 ++++
+ 8 files changed, 2561 insertions(+), 2 deletions(-)
+ create mode 100644 src/platform/libretro/libretro_link.h
+ create mode 100644 src/platform/libretro/link_gb.c
+ create mode 100644 src/platform/libretro/link_gb.h
+ create mode 100644 src/platform/libretro/link_gba.c
+ create mode 100644 src/platform/libretro/link_gba.h
+ create mode 100644 src/platform/libretro/link_port.c
+ create mode 100644 src/platform/libretro/link_port.h
+
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index 12e79131c..ffbb8e63f 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -27,6 +27,9 @@
+ #include <mgba-util/vfs.h>
+ 
+ #include "libretro_core_options.h"
++#include "link_gb.h"
++#include "link_gba.h"
++#include "link_port.h"
+ 
+ #define GB_SAMPLES 512
+ /* An alpha factor of 1/180 is *somewhat* equivalent
+@@ -67,6 +70,28 @@ static int32_t _readGyroZ(struct mRotationSource* source);
+ 
+ static struct mCore* core;
+ static mColor* outputBuffer = NULL;
++
++/* The link cable (link_port.h). The frontend gives the interface per core
++ * instance, so like the rest of this file it lives in statics: one console
++ * per instance. */
++static struct retro_link_interface linkInterface;
++static struct LinkPort linkPort;
++static struct GBALinkSIO linkGba;
++static struct GBLinkSIO linkGb;
++static bool linkAttached = false;
++/* The last video frame that finished: with the cable attached, retro_run
++ * ends by emulated time, not on a vblank. */
++static mColor* linkVideo = NULL;
++static struct mCoreCallbacks linkCallbacks;
++
++static const struct retro_link_port_info linkPortGba = {
++	0, "gba-sio", "Link cable", GBA_ARM7TDMI_FREQUENCY, MAX_GBAS, 0, 0
++};
++static const struct retro_link_port_info* const linkPortsGba[] = { &linkPortGba, NULL };
++static const struct retro_link_port_info linkPortGb = {
++	0, "gb-sio", "Link cable", 8388608, 2, 0, 0
++};
++static const struct retro_link_port_info* const linkPortsGb[] = { &linkPortGb, NULL };
+ static int16_t *audioSampleBuffer = NULL;
+ static size_t audioSampleBufferSize;
+ static float audioSamplesPerFrameAvg;
+@@ -612,10 +637,14 @@ void retro_run(void) {
+ 		}
+ 	}
+ 
+-	core->runFrame(core);
++	if (linkAttached) {
++		LinkPortRunFrame(&linkPort, core);
++	} else {
++		core->runFrame(core);
++	}
+ 	unsigned width, height;
+ 	core->currentVideoSize(core, &width, &height);
+-	videoCallback(outputBuffer, width, height, BYTES_PER_PIXEL * 256);
++	videoCallback(linkAttached ? linkVideo : outputBuffer, width, height, BYTES_PER_PIXEL * 256);
+ 
+ #ifdef M_CORE_GBA
+ 	if (core->platform(core) == mPLATFORM_GBA) {
+@@ -649,6 +678,82 @@ void retro_run(void) {
+ #endif
+ }
+ 
++static void _linkFrameEnded(void* context) {
++	UNUSED(context);
++	memcpy(linkVideo, outputBuffer, VIDEO_BUFF_SIZE);
++}
++
++/* At load, once the console is reset: a frontend that hosts a link bus gets
++ * the console's serial port on it. */
++static void _linkAttach(void) {
++	struct LinkPortProtocol protocol;
++	linkAttached = false;
++#ifdef M_CORE_GBA
++	if (core->platform(core) == mPLATFORM_GBA) {
++		struct GBA* gba = core->board;
++		if (!LinkPortGetInterface(environCallback, &linkInterface, linkPortsGba)) {
++			return;
++		}
++		GBALinkSIOCreate(&linkGba, &linkPort);
++		GBALinkSIOProtocol(&linkGba, &protocol);
++		if (!LinkPortAttach(&linkPort, &linkInterface, linkPortGba.port, linkPortGba.protocol_id,
++		                    linkPortGba.clock_rate, core->frameCycles(core), core->timing, &protocol)) {
++			return;
++		}
++		GBASIOSetDriver(&gba->sio, &linkGba.d);
++		linkAttached = true;
++	}
++#endif
++#ifdef M_CORE_GB
++	if (core->platform(core) == mPLATFORM_GB) {
++		struct GB* gb = core->board;
++		/* A Super Game Boy runs at another clock and has no link port. */
++		if (gb->model & GB_MODEL_SGB) {
++			return;
++		}
++		if (!LinkPortGetInterface(environCallback, &linkInterface, linkPortsGb)) {
++			return;
++		}
++		GBLinkSIOCreate(&linkGb, &linkPort, (gb->model & GB_MODEL_CGB) != 0);
++		GBLinkSIOProtocol(&linkGb, &protocol);
++		if (!LinkPortAttach(&linkPort, &linkInterface, linkPortGb.port, linkPortGb.protocol_id,
++		                    linkPortGb.clock_rate, core->frameCycles(core), core->timing, &protocol)) {
++			return;
++		}
++		GBSIOSetDriver(&gb->sio, &linkGb.d);
++		linkAttached = true;
++	}
++#endif
++	if (!linkAttached) {
++		return;
++	}
++	linkVideo = malloc(VIDEO_BUFF_SIZE);
++	memset(linkVideo, 0xFF, VIDEO_BUFF_SIZE);
++	memset(&linkCallbacks, 0, sizeof(linkCallbacks));
++	linkCallbacks.videoFrameEnded = _linkFrameEnded;
++	core->addCoreCallbacks(core, &linkCallbacks);
++}
++
++static void _linkDetach(void) {
++	if (!linkAttached) {
++		return;
++	}
++#ifdef M_CORE_GBA
++	if (core->platform(core) == mPLATFORM_GBA) {
++		GBASIOSetDriver(&((struct GBA*) core->board)->sio, NULL);
++	}
++#endif
++#ifdef M_CORE_GB
++	if (core->platform(core) == mPLATFORM_GB) {
++		GBSIOSetDriver(&((struct GB*) core->board)->sio, NULL);
++	}
++#endif
++	LinkPortDetach(&linkPort);
++	free(linkVideo);
++	linkVideo = NULL;
++	linkAttached = false;
++}
++
+ static void _setupMaps(struct mCore* core) {
+ #ifdef M_CORE_GBA
+ 	if (core->platform(core) == mPLATFORM_GBA) {
+@@ -838,6 +943,9 @@ static void _setupMaps(struct mCore* core) {
+ 
+ void retro_reset(void) {
+ 	core->reset(core);
++	if (linkAttached) {
++		LinkPortReanchor(&linkPort);
++	}
+ 	mRumbleIntegratorReset(&rumble);
+ 	_setupMaps(core);
+ }
+@@ -990,6 +1098,7 @@ bool retro_load_game(const struct retro_game_info* game) {
+ 
+ 	core->reset(core);
+ 	_setupMaps(core);
++	_linkAttach();
+ 
+ 	return true;
+ }
+@@ -998,6 +1107,7 @@ void retro_unload_game(void) {
+ 	if (!core) {
+ 		return;
+ 	}
++	_linkDetach();
+ 	mCoreConfigDeinit(&core->config);
+ 	core->deinit(core);
+ 	mappedMemoryFree(data, dataSize);
+@@ -1042,6 +1152,9 @@ bool retro_unserialize(const void* data, size_t size) {
+ 	struct VFile* vfm = VFileFromConstMemory(data, size);
+ 	bool success = mCoreLoadStateNamed(core, vfm, SAVESTATE_RTC);
+ 	vfm->close(vfm);
++	if (linkAttached) {
++		LinkPortReanchor(&linkPort);
++	}
+ 	return success;
+ }
+ 
+diff --git a/src/platform/libretro/libretro_link.h b/src/platform/libretro/libretro_link.h
+new file mode 100644
+index 000000000..a05971bdd
+--- /dev/null
++++ b/src/platform/libretro/libretro_link.h
+@@ -0,0 +1,924 @@
++/* libretro_link.h: the link interface (RETRO_ENVIRONMENT_GET_LINK_INTERFACE,
++ * env 109, experimental), taken verbatim from libretro.h in RetroArch pull
++ * request #20167 ("libretro.h: add a link interface, with a link bus in
++ * libretro-common"; Davey-Hughes/RetroArch, branch link-bus, commit
++ * 9157a3c26410d23c87aae0ad7b29f6a9607f35a0). Still a draft upstream: until it
++ * is merged into libretro.h, this file holds the part of the header that
++ * pull request adds, so it can sit next to the libretro.h a project already
++ * has. Include libretro.h first.
++ *
++ * The license of libretro.h applies to this file:
++ *
++ * Copyright (C) 2010-2024 The RetroArch team
++ *
++ * Permission is hereby granted, free of charge,
++ * to any person obtaining a copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation the rights to
++ * use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++#ifndef LIBRETRO_LINK_H__
++#define LIBRETRO_LINK_H__
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#ifndef RETRO_ENVIRONMENT_GET_LINK_INTERFACE
++
++/**
++ * Gives a core access to a link bus hosted by the frontend, so that core
++ * instances can emulate consoles joined by a cable, an infrared link or a
++ * radio.
++ *
++ * Each core instance emulates one \em console, and the consoles a frontend
++ * runs together are a \em session. A \em port is one link socket of one
++ * console; a console may have several. A \em bus is a set of ports the
++ * frontend has joined: the two ends of a cable, a chain of four consoles,
++ * every radio in a session. The other ports on a port's bus are its \em peers.
++ * A port the frontend has joined to nothing is <em>cabled to nothing</em>.
++ *
++ * The frontend arbitrates emulated time and moves payloads without
++ * interpreting them. The wire protocol stays in the cores.
++ *
++ * Each port has a clock of its own, counted in \em ticks at the rate the core
++ * gave when it attached the port. In each advance call
++ * (\c retro_link_advance_t or \c retro_link_advance_multi_t) the core
++ * publishes the port's <em>local tick</em>, which is where the core is now on
++ * that clock, and its \em promise, the tick before which the core will send
++ * nothing on that port. The call returns the port's \em grant: how far the
++ * frontend lets the core run on that clock.
++ *
++ * Should be called in \c retro_init or \c retro_load_game. The returned
++ * function pointers remain valid until \c retro_deinit, whether or not
++ * anything attaches. A core whose port list (\c retro_link_port_info) changes
++ * makes the call again with the new list. The call may be made again in any
++ * entry point; a new list governs later attaches only, and a port attached
++ * under the old list stays attached.
++ *
++ * \c data points to a <tt>struct retro_link_interface</tt> that the core
++ * prepares before the call: it sets the whole struct to zero, then sets
++ * \c interface_version to #RETRO_LINK_INTERFACE_VERSION, \c ports to its port
++ * list or leaves it \c NULL, and \c flags to its core flags or leaves it 0.
++ * The call returns \c false if \c data is \c NULL or \c interface_version is
++ * 0. When it returns \c true the frontend has set \c interface_version to the
++ * lower of the core's version and the highest version the frontend provides,
++ * and has set every function pointer that version defines; none of them is
++ * \c NULL. The frontend has written to no other member: a member that only a
++ * later version defines is as the core left it, and the core must not use it.
++ * When the call returns \c false the core uses no member of the struct.
++ *
++ * Every function of the interface is called on the thread that is running the
++ * core's entry points, the \c retro_* functions the frontend calls.
++ * \c send_msg, \c recv_msg, \c peek, \c advance and \c advance_multi are called
++ * only inside \c retro_run. \c attach, \c detach and \c peers may also be
++ * called inside \c retro_load_game, \c retro_reset, \c retro_unserialize and
++ * \c retro_unload_game. Ports still attached when \c retro_unload_game returns
++ * are detached by the frontend then, so a console that is gone bounds no peer.
++ * A core that emulates on a thread of its own hands its link calls over to the
++ * thread that is running \c retro_run.
++ *
++ * A <em>frame edge</em> is the moment between two \c retro_run calls of a
++ * console, and the \em span of a \c retro_run is the emulated time it covers.
++ * While a core has a port attached, every \c retro_run of that core covers the
++ * same fixed span. That span is a whole number of ticks on the clock of every
++ * port the core attaches; a core picks clock rates that make it so. Where the
++ * emulated hardware's video frames vary in length or restart (a Game Boy
++ * turning its LCD off and on), the core ends \c retro_run by emulated time,
++ * not on a video frame, and shows the video frame that finished within it, if
++ * any. The frontend places the frame edges of every console in a session on
++ * one timeline of emulated time. Consoles started together whose spans are
++ * equal reach every frame edge together. Consoles of different spans have
++ * their edges at different instants, and one may start a \c retro_run while
++ * another is inside one. A core needs to know no span but its own.
++ *
++ * A port's <em>frame-end tick</em> is the tick on its clock at which the span
++ * of the current \c retro_run ends. From a core, each \c retro_run holds these
++ * advances, in this order:
++ * - The frame-start advance. At the start of every \c retro_run a core
++ *   advances every port it has attached, passing as \c local_tick the tick the
++ *   port stands at. It does so before it emulates anything and before any
++ *   other call on those ports. This gives the frontend each port's tick at a
++ *   frame edge. A \c retro_run that finishes a frame saved inside an advance
++ *   makes that advance instead (see #RETRO_LINK_SAVE_IN_ADVANCE).
++ * - The advances it makes as it runs, as often as it needs to keep running
++ *   (see \c retro_link_advance_t).
++ * - The frame-end publish. Before \c retro_run returns, a core advances every
++ *   port it has attached, passing the port's frame-end tick as both
++ *   \c local_tick and \c request_tick, even when it finished an instruction
++ *   past that tick (see \c retro_link_advance_t). This advance asks for
++ *   nothing, and so returns without waiting.
++ *
++ * In none of these advances does \c request_tick pass the port's promise or
++ * the port's frame-end tick; \c retro_link_advance_t says how the frontend
++ * grants a request that does.
++ *
++ * A core with one attached port may make each of these advances with
++ * \c advance. A core with several makes each with one \c advance_multi call
++ * that lists them all, never with an \c advance call for each port.
++ *
++ * After the frame-end publish a port stands at its frame-end tick. The
++ * frame-start advance of the next \c retro_run therefore passes the same
++ * \c local_tick, unless \c retro_unserialize or \c retro_reset came between.
++ *
++ * Link behaviour is deterministic: the same inputs give the same result on any
++ * frontend. Nothing a core does on a link may depend on host time, such as the
++ * wall clock or how long a call took to return. A \em message is one payload
++ * sent with \c retro_link_send_t, and its \em stamp is the tick on the sending
++ * port's clock that it is sent at, which that call may raise. Its <em>landing
++ * tick</em> is the instant of its stamp, after any raise, expressed on the
++ * receiving port's clock; a message for a held console lands as the rule on
++ * holds below says. A core applies a message at its landing tick, never at the
++ * moment it receives it. A message that lands inside an instruction the core
++ * finishes past a grant or a frame-end tick (see \c retro_link_advance_t) is
++ * applied right after that instruction.
++ *
++ * A core's save state holds everything its link driver needs: registers, a
++ * pending transfer, data latched from a peer, messages received and not yet
++ * applied, and whatever makes its tick counters agree with that state. On
++ * \c retro_unserialize a core does not reset its link driver, and does not
++ * detach and re-attach a port that is attached both before and after. Where
++ * the loaded state differs in whether a port exists (a radio that was off is
++ * now on), the core attaches or detaches that port inside
++ * \c retro_unserialize. Handles stay valid across \c retro_unserialize and
++ * \c retro_reset.
++ *
++ * After \c retro_unserialize or \c retro_reset a port's ticks may be any
++ * values, except that a frame saved inside an advance resumes at the ticks it
++ * was saved at (see #RETRO_LINK_SAVE_IN_ADVANCE); at any other time they never
++ * go backwards. The frontend \em re-joins a port whose numbering has changed
++ * in this way, or whose console has been held (below): it pairs the port's
++ * tick with an instant of the timeline, the one its own console's frame edge
++ * stands at or, after a hold, the one at which the hold ends. The tick it
++ * pairs is the \c local_tick of the port's next advance, the one that starts
++ * the next \c retro_run, or, for a frame saved inside an advance and loaded,
++ * the tick that frame started at, which the session state holds. After a
++ * change of numbering, messages in flight land at the same instant as before,
++ * expressed in the port's new ticks, and promises, stamps and grants from
++ * before the change no longer bind the port's numbering. The port keeps the
++ * span it showed before the change (see \c retro_link_advance_t).
++ *
++ * \c retro_reset is the console's reset button: messages the console had sent
++ * stay on the bus, and messages for it are delivered to the console after its
++ * reset.
++ *
++ * The frontend, for its part, keeps these rules:
++ * - It saves the state of a session only when every console in it is at a
++ *   frame edge or, if its core set #RETRO_LINK_SAVE_IN_ADVANCE, inside an
++ *   advance. Beside the cores' states it saves the contents of the bus, which
++ *   are the messages in flight, each port's published ticks, the span each
++ *   port showed (see \c retro_link_advance_t) and the reports pending for each
++ *   port, and, for a console inside an advance, that advance and the start of
++ *   its frame. It restores them together, matching ports to the restored bus
++ *   by console and port number. A \c retro_run that finishes a frame saved
++ *   inside an advance gets that frame's input.
++ * - It loads the state of a session only when every console in it is at a
++ *   frame edge. To get there it may abandon the frames in progress: it
++ *   releases the session (below), each core finishes its frame, and the
++ *   frontend discards what those frames produced and loads the state before
++ *   any other \c retro_run.
++ * - A session state holds which ports are cabled and which consoles are held.
++ *   A load restores them with the bus, so each core sees the membership its
++ *   state was saved with, no change is reported for the load, and pending
++ *   reports come back as saved. A frontend that keeps the current cabling
++ *   cables it again after the load, a change like any other.
++ * - It may join ports at any moment, wherever the consoles stand: a cable
++ *   plugged in, a port joining a shared medium, an attach taking effect, a
++ *   port let in when a place under \c max_ports frees. Two ports that did not
++ *   hear each other before start to at the later of their two consoles' first
++ *   frame edges at or after the change. Before that instant nothing passes
++ *   between them and neither bounds the other's grant; from it each bounds the
++ *   other as any peer does. A console with no place on the timeline (one never
++ *   placed, one held, or one at a frame edge that has made no frame-end
++ *   publish since it was placed) is placed at the latest of its placed new
++ *   peers' first frame edges at or after the change, so it joins every peer
++ *   there; with none, at the latest first frame edge of every placed console
++ *   (its current edge, for one whose first frame edge is not known yet), and
++ *   with none of those, at the start of the session. A place is rounded up to
++ *   the next instant that is a whole tick of the clock of every port in the
++ *   console's port list, or of every port it has attached if it gave none. A
++ *   port attached later whose clock does not see its console's frame edge as
++ *   a whole tick places that console again, as the end of a hold does. While
++ *   a console on the bus a join would make is inside a frame and has made no
++ *   frame-end publish since it was placed, its first frame edge is not known:
++ *   the join, or the end of a hold, waits for a later moment, which the
++ *   frontend records for replay.
++ * - It takes a port off a bus (a cable pulled, a port left out under
++ *   \c max_ports) only when that port's console is at a frame edge, at an
++ *   instant t, and while no peer's console has passed its first frame edge at
++ *   or after t. The port leaves at once. To each other port of the bus it is a
++ *   silent member (see \c retro_link_detach_t) from t until that port's
++ *   console reaches its first frame edge at or after t. A message sent to it
++ *   after the pull which would land at or after t is dropped; the messages sent
++ *   before, and those it sent, stay. A held console's port may be taken off
++ *   at any moment: each other port sees it go at its own console's first
++ *   frame edge at or after both that moment and the edge where the hold
++ *   began, and the held console when its hold ends.
++ * - Each port sees a change of its bus's membership at its own console's
++ *   first frame edge at or after the change. The frontend records each change
++ *   for replay with the frame index, for every console concerned, at which it
++ *   applies.
++ * - It may \em hold a console, which is to leave it standing at a frame edge
++ *   for a time while other consoles run; \c idle_ticks of
++ *   \c retro_link_port_info says when it may. A console that is not held is
++ *   \em running. A hold begins at a frame edge of the held console, with its
++ *   buses idle, wherever the other consoles stand. It ends at once: the
++ *   console is placed on the timeline and its ports join as above, and the
++ *   time it was held is lost to the link. A hold and its end are recorded for
++ *   replay as changes of membership are. A message sent to a held console
++ *   waits, and one that would land earlier lands at the frame edge where the
++ *   hold ends.
++ * - It may \em release every port of the session, to shut the session's link
++ *   down or to bring every console to a frame edge for a load: each advance
++ *   that has not returned, and each advance made afterwards, returns
++ *   #RETRO_LINK_UNBOUNDED, with #RETRO_LINK_WAKE_DETACHED if the core asked
++ *   for wake flags (the \c wake_flags of \c retro_link_advance_t). Every core
++ *   then finishes its frame and returns from \c retro_run before it is
++ *   unloaded or a state is loaded. A release ends only with the load of a
++ *   session state, and a core keeps nothing of a release outside its state.
++ *   A release is not a pulled cable, which is a change of membership (see
++ *   \c retro_link_peers_t).
++ *
++ * This interface is independent of the netpacket interface
++ * (#RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE), and a core may offer both. The
++ * frontend starts no netpacket session for consoles it runs in one process on
++ * a bus.
++ *
++ * @param[in,out] data <tt>struct retro_link_interface *</tt>. Prepared by the
++ * core and completed by the frontend as described above.
++ * @return \c true if the frontend hosts a link bus for this core instance.
++ * \c false otherwise, which a core must treat as nothing plugged in. The
++ * frontend may return \c false to an instance that is on no bus, such as the
++ * hidden copy it runs for run-ahead.
++ * @see retro_link_interface
++ */
++#define RETRO_ENVIRONMENT_GET_LINK_INTERFACE (109 | RETRO_ENVIRONMENT_EXPERIMENTAL)
++
++/**
++ * The version of the link interface that this header describes. A core sets
++ * the \c interface_version member of \c retro_link_interface to it. A later
++ * version only appends members to \c retro_link_interface,
++ * \c retro_link_port_info and \c retro_link_wait, and the frontend reads and
++ * writes only the members of the version it set in \c interface_version.
++ */
++#define RETRO_LINK_INTERFACE_VERSION 1
++
++/**
++ * The most bytes the payload of one message may hold. \c retro_link_send_t
++ * returns \c false for a longer payload.
++ */
++#define RETRO_LINK_MAX_PAYLOAD 4096
++
++/**
++ * Returned by \c retro_link_advance_t, and written to \c grant by
++ * \c retro_link_advance_multi_t, when nothing bounds this core on the port:
++ * the port is not attached, the port is cabled to nothing, or the frontend has
++ * released it. The core then runs freely as far as that port is concerned. It
++ * is never returned because the port's peers are held or are silent members
++ * (see \c retro_link_detach_t).
++ */
++#define RETRO_LINK_UNBOUNDED ((uint64_t)-1)
++
++/**
++ * Value of the \c to argument of \c retro_link_send_t meaning "every other
++ * port on this port's bus".
++ */
++#define RETRO_LINK_BROADCAST 0xFF
++
++/**
++ * Reports made through the \c wake_flags argument of \c retro_link_advance_t
++ * and the \c wake_flags member of \c retro_link_wait, to a core that asks for
++ * them. More than one may be set. The frontend reports only the flags of the
++ * version it set in \c interface_version.
++ *
++ * A flag is a report attached to a return the advance makes anyway: asking for
++ * flags changes neither when an advance returns nor what it grants. An advance
++ * never returns early for a message. The one return that comes before a
++ * request is granted is the release (see
++ * #RETRO_ENVIRONMENT_GET_LINK_INTERFACE); #RETRO_LINK_WAKE_DETACHED reports
++ * it, and that return comes whether or not the core asked for flags.
++ *
++ * A report is not lost when a core does not ask for it: it stays pending, and
++ * is given on the port's next advance that asks for reports. The last report
++ * is the return of the port's previous advance that asked for them. A core
++ * that asks on only some advances is thus told, on each that asks, what has
++ * happened since the last report. Pending reports are kept across
++ * \c retro_reset and holds. A detach or a release discards them: a return that
++ * reports #RETRO_LINK_WAKE_DETACHED reports nothing else. For the first advance
++ * that asks for reports after a port's attach, the attach counts as the last
++ * report: if the port is on a bus by then, its joining is a membership change,
++ * reported as #RETRO_LINK_WAKE_TOPOLOGY.
++ *
++ * A core should refresh \c retro_link_peers_t on #RETRO_LINK_WAKE_TOPOLOGY
++ * before asking to advance again. It does not wait for
++ * #RETRO_LINK_WAKE_MESSAGE before it receives: a core receives after every
++ * advance, whether or not a flag was reported (see \c retro_link_advance_t).
++ *
++ * #RETRO_LINK_WAKE_NONE is no report. Set by the core in \c retro_link_wait
++ * before a call, it also means that the entry asks for no reports.
++ */
++#define RETRO_LINK_WAKE_NONE     0u
++/**
++ * Since the last report, a grant has made receivable on this port a message
++ * that was not receivable before (see \c retro_link_recv_t). For a core that
++ * asks on every advance, that grant is this return's; for one that asks only
++ * on some, it may be the grant of an earlier advance that did not ask.
++ */
++#define RETRO_LINK_WAKE_MESSAGE  (1u << 0)
++/**
++ * This port's bus membership has changed since the last report. A cable pulled
++ * from the port or plugged into it is such a change. A port sees a change only
++ * at a frame edge of its own console, when none of its advances is waiting, so
++ * a change makes no advance return early: it is reported on the port's next
++ * advance that asks for reports.
++ */
++#define RETRO_LINK_WAKE_TOPOLOGY (1u << 1)
++/**
++ * The port is not attached, or the frontend has released it. The grant is
++ * #RETRO_LINK_UNBOUNDED.
++ */
++#define RETRO_LINK_WAKE_DETACHED (1u << 2)
++
++/**
++ * Flag of \c retro_link_port_info for a port on a shared medium: every port in
++ * the session that sets this flag with the same protocol id is on one bus as
++ * far as \c max_ports allows, and hears every other there with no cabling
++ * step. A port with no peer is cabled to nothing. A radio, or a wired network
++ * every console shares, such as an Ethernet hub, sets it. A cable or an
++ * infrared port does not, and the user joins those.
++ *
++ * A radio port sends with #RETRO_LINK_BROADCAST or to one peer's index on the
++ * bus (see \c retro_link_peers_t), and keeps channels, beacons and addressing
++ * in the payload. Its promise is one air-time ahead of its local tick, an
++ * air-time being one transmission's duration on the medium. A radio that is
++ * switched off detaches its port (see \c retro_link_detach_t).
++ */
++#define RETRO_LINK_PORT_SHARED_MEDIUM (1u << 0)
++
++/**
++ * Flag of the \c flags member of \c retro_link_interface, set by a core whose
++ * \c retro_serialize_size and \c retro_serialize may be called while one of
++ * its advances has not returned (see \c retro_link_advance_t). Its state then
++ * holds that advance. After the state is loaded, the core's next
++ * \c retro_run starts by making that advance again in place of the
++ * frame-start advance, with the same entries, \c local_tick, \c safe_tick and
++ * \c request_tick, asking for reports as before. It then runs to the
++ * frame-end tick of the frame it was saved in and makes the frame-end publish
++ * there: that \c retro_run covers the rest of that frame only. The advance
++ * made again returns with the grant and the reports the one saved would have
++ * had.
++ */
++#define RETRO_LINK_SAVE_IN_ADVANCE (1u << 0)
++
++/**
++ * The protocol ids in use, named as \c retro_link_attach_t says. The first
++ * core to ship an id defines its payloads, and every later core matches them.
++ */
++#define RETRO_LINK_PROTOCOL_ETHERNET       "ethernet"
++#define RETRO_LINK_PROTOCOL_GB_SIO         "gb-sio"
++#define RETRO_LINK_PROTOCOL_GBA_JOY        "gba-joy"
++#define RETRO_LINK_PROTOCOL_GBA_SIO        "gba-sio"
++#define RETRO_LINK_PROTOCOL_GBC_IR         "gbc-ir"
++#define RETRO_LINK_PROTOCOL_GG_EXT         "gg-ext"
++#define RETRO_LINK_PROTOCOL_JAG_UART       "jag-uart"
++#define RETRO_LINK_PROTOCOL_LYNX_COMLYNX   "lynx-comlynx"
++#define RETRO_LINK_PROTOCOL_NGP_SIO        "ngp-sio"
++#define RETRO_LINK_PROTOCOL_PS2_ILINK_1394 "ps2-ilink-1394"
++#define RETRO_LINK_PROTOCOL_PSX_SIO        "psx-sio"
++#define RETRO_LINK_PROTOCOL_SATURN_SCI     "saturn-sci"
++#define RETRO_LINK_PROTOCOL_VB_COMM        "vb-comm"
++#define RETRO_LINK_PROTOCOL_VMU_SIO        "vmu-sio"
++#define RETRO_LINK_PROTOCOL_WS_SIO         "ws-sio"
++
++/**
++ * An attached port. Returned by \c retro_link_attach_t and passed to every
++ * other call. Opaque to the core. There is one handle for each port number of a
++ * core instance, from the port's first attach until \c retro_deinit returns, so
++ * a re-attach returns the same handle. A handle stays valid across
++ * \c retro_unserialize and \c retro_reset, and stays live while its port is
++ * cabled to nothing. \c NULL is never a handle, and a call passed \c NULL
++ * answers as for a port that is not attached.
++ */
++typedef struct retro_link_port retro_link_port_t;
++
++/**
++ * Attaches one of the core's ports, which lets the frontend join it to a bus.
++ *
++ * An attach made inside \c retro_run takes effect at a later frame edge of its
++ * console, which the frontend chooses and records as an input for replay;
++ * until then the port is cabled to nothing. An attach made inside
++ * \c retro_load_game, \c retro_reset, \c retro_unserialize or
++ * \c retro_unload_game is at a frame edge already.
++ *
++ * If the core has given a port list, the three arguments must match one entry
++ * of it.
++ *
++ * @param port The core's port number. A console with more than one socket
++ * distinguishes them here.
++ * @param protocol_id Names the emulated wire protocol. Ports whose ids differ
++ * are never joined to each other. An id is lowercase, the system, a hyphen and
++ * the port, such as "gb-sio", "gbc-ir" or "gba-sio" (see the
++ * \c RETRO_LINK_PROTOCOL_* macros). A cable is named after the system whose
++ * port defines it. A standard medium that several systems share is named
++ * after the standard alone, such as "ethernet", and its ports set
++ * #RETRO_LINK_PORT_SHARED_MEDIUM where they share one hub. A change to a
++ * payload format takes a new id, so builds that disagree on the format never
++ * join. RetroArch's libretro-common/link/PROTOCOLS.md gives the payloads.
++ * @param clock_rate Ticks of this port's clock per second of emulated time,
++ * e.g. 16777216 for a Game Boy Advance. Must not be zero.
++ * @return A handle for every other call on this port, or \c NULL if the port
++ * could not be attached. \c NULL when the core has given a port list and the
++ * arguments match no entry of it. Attaching an attached port returns its handle
++ * if \c protocol_id and \c clock_rate are those it was attached with, and
++ * \c NULL otherwise, without consulting the port list, so a new list does not
++ * change an attach already made.
++ */
++typedef retro_link_port_t *(RETRO_CALLCONV *retro_link_attach_t)(unsigned port,
++      const char *protocol_id, uint64_t clock_rate);
++
++/**
++ * Detaches a port, which leaves its bus.
++ *
++ * A detach made inside \c retro_run takes effect at a later frame edge of its
++ * console, which the frontend chooses and records as an input for replay.
++ * Until then the port stays on its bus as a silent member: from the moment
++ * of the call it bounds no peer's grant, and at that edge the messages sent
++ * to it are dropped. A port whose peers are all held or silent members is
++ * granted its request, bounded as \c retro_link_advance_t says. The detached
++ * port leaves its bus at that edge, a membership change each peer sees at the
++ * first frame edge of its own console at or after it and is told of through
++ * #RETRO_LINK_WAKE_TOPOLOGY on its next advance that asks for reports. A
++ * detach made inside \c retro_load_game, \c retro_reset, \c retro_unserialize
++ * or \c retro_unload_game is at a frame edge already.
++ *
++ * After a detach the core's own calls on the handle answer at once, even inside
++ * \c retro_run, as for a port that is not attached, while each peer keeps it as
++ * a silent member until that peer sees the change.
++ *
++ * @param handle The handle returned by \c retro_link_attach_t.
++ */
++typedef void (RETRO_CALLCONV *retro_link_detach_t)(retro_link_port_t *handle);
++
++/**
++ * Current membership of this port's bus.
++ *
++ * The membership a port sees changes only at a frame edge of its own console.
++ * A core learns of a change on the port's next advance that asks for wake
++ * flags, through #RETRO_LINK_WAKE_TOPOLOGY, and reads the new membership with
++ * this call. A port's index on its bus is fixed while the membership it sees
++ * is unchanged; indexes are assigned in the order of the session's consoles,
++ * then of port numbers. The indexes of the other calls on a port are in the
++ * membership that port sees.
++ *
++ * A pulled cable is a membership change, not a detach. The handle stays live,
++ * the port is cabled to nothing, and this call returns -1. The ports left on
++ * the bus stay bound by each other. Plugging the cable back is another change.
++ *
++ * @param handle The handle returned by \c retro_link_attach_t.
++ * @param[out] count If non-\c NULL, receives the number of ports on the bus,
++ * including this one, or 0 when the call returns -1.
++ * @return This port's index on the bus, or -1 when the port is not attached or
++ * is cabled to nothing.
++ */
++typedef int (RETRO_CALLCONV *retro_link_peers_t)(retro_link_port_t *handle, unsigned *count);
++
++/**
++ * Queues \c buf for delivery to a peer, stamped at \c tick on this port's
++ * clock. The frontend copies the payload before the call returns. A payload
++ * longer than #RETRO_LINK_MAX_PAYLOAD is refused.
++ *
++ * The message reaches the ports on the bus as this port sees it when it is
++ * sent: the port that \c to names, or every other port with
++ * #RETRO_LINK_BROADCAST. A port on the bus that has not yet advanced is among
++ * them. A port that joins the bus later does not get the message.
++ *
++ * @param handle The handle returned by \c retro_link_attach_t.
++ * @param tick When the event happens, on this port's clock. The core stamps at
++ * or after the promise the port has published; the frontend raises a lower
++ * stamp to that promise and still sends the message. The stamp must not be
++ * below the \c local_tick of the port's latest advance.
++ * @param to The receiving port's index on the bus, in the membership this
++ * port sees, or #RETRO_LINK_BROADCAST.
++ * @param buf The payload. May be \c NULL only when \c len is 0.
++ * @param len The payload's length in bytes. 0 sends a message whose payload is
++ * empty.
++ * @return In this order: \c false if the port is not attached, \c len exceeds
++ * #RETRO_LINK_MAX_PAYLOAD or \c buf is \c NULL with \c len above 0, whatever
++ * the port's cabling; otherwise \c true on a port that is cabled to nothing or
++ * has been released, whatever index \c to names, and the message is dropped, as
++ * on a cable with nothing at its other end; otherwise \c false if \c to is an
++ * index that names no other port on the bus. The call may also return \c false
++ * when the frontend is out of memory. Nothing is queued when the call returns
++ * \c false.
++ */
++typedef bool (RETRO_CALLCONV *retro_link_send_t)(retro_link_port_t *handle, uint64_t tick,
++      unsigned to, const void *buf, size_t len);
++
++/**
++ * Takes the next message off this port's queue: copies its payload to \c buf
++ * and removes it from the queue.
++ *
++ * Messages come out ordered by landing tick, then by the sender's index on the
++ * bus, then in the order they were sent.
++ *
++ * A message is \em receivable once its landing tick is below the port's grant,
++ * the value the port's latest advance gave, and it is handed out only then. By
++ * then nothing sent later can land before it, so the order above is final.
++ * Until then it stays queued. Messages become receivable as grants pass their
++ * landing ticks, so a core calls this after every advance, until no message
++ * can be handed out, whether or not a flag was reported (see
++ * \c retro_link_advance_t).
++ *
++ * When no message can be handed out the call returns \c false and writes 0 to
++ * \c *len. When \c *len on entry is less than the length of the next message
++ * the call returns \c false, writes that length to \c *len and leaves the
++ * message queued. So after \c false, \c *len is 0 for nothing to take and
++ * otherwise the capacity to call again with. A message whose payload is empty
++ * is taken with \c true and \c *len 0.
++ *
++ * When \c buf is \c NULL and a message can be handed out, the call removes
++ * that message without copying it, whatever \c *len was, and returns \c true;
++ * \c *len is then not meaningful. This discards the message
++ * \c retro_link_peek_t returned.
++ *
++ * @param handle The handle returned by \c retro_link_attach_t.
++ * @param[out] tick The landing tick: when the event lands, on this port's
++ * clock. Not written when \c NULL.
++ * @param[out] from The sender's index on the bus, in the membership this port
++ * saw at the instant the sender stood at when it sent or, if this port did
++ * not see the sender then, in the membership it saw when the message
++ * landed. Not written when \c NULL.
++ * @param[out] buf Receives the payload. \c NULL to discard the message.
++ * @param[in,out] len Buffer capacity on entry, bytes written on return. After
++ * \c false, 0 or the length needed, as above. \c NULL only with a \c NULL
++ * \c buf, to discard; with a buffer and a \c NULL \c len the call takes
++ * nothing and returns \c false.
++ * @return \c true when a message was taken. \c false when no message can be
++ * handed out or the buffer is too small; \c *len tells which.
++ */
++typedef bool (RETRO_CALLCONV *retro_link_recv_t)(retro_link_port_t *handle, uint64_t *tick,
++      unsigned *from, void *buf, size_t *len);
++
++/**
++ * Publishes a port's local tick and promise, then asks how far the core may
++ * run on that port's clock. The value returned is the port's grant.
++ *
++ * A core never emulates past the grant of any port it has attached, except to
++ * finish the instruction in progress (below). So a core with an attached port
++ * calls this as often as it needs to keep running. A core that advances only
++ * when the emulated program polls the port breaks this rule.
++ *
++ * Since many emulators stop only between instructions, a core may finish the
++ * instruction in progress past a port's grant or past its frame-end tick (see
++ * #RETRO_ENVIRONMENT_GET_LINK_INTERFACE). On that port the core counts as
++ * having stopped at that tick: it passes the grant as the \c local_tick of its
++ * next advance, or the frame-end tick in the frame-end publish, and carries
++ * the time it ran beyond that tick over into what it runs next, toward the
++ * next grant or in the next \c retro_run.
++ *
++ * This call is \c retro_link_advance_multi_t with one entry. A core with more
++ * than one attached port does not use it: it advances all its ports together
++ * with \c retro_link_advance_multi_t, at the start of \c retro_run and every
++ * time after.
++ *
++ * \c request_tick never passes the port's promise. The frontend grants a
++ * request that passes the promise as if it were the promise. So a port whose
++ * promise equals its local tick is granted nothing beyond where it stands: a
++ * core that wants to run promises ahead. With every request within its port's
++ * promise, the port that holds the lowest promise on a bus asks for no more
++ * than every peer has promised, so some port can always be granted.
++ *
++ * \c request_tick never passes the port's frame-end tick either (see
++ * #RETRO_ENVIRONMENT_GET_LINK_INTERFACE). The frontend grants a request that
++ * passes the frame-end tick as if it were that tick. For this the frontend
++ * takes the frame-end tick to be the port's tick at the frame edge plus the
++ * span the port showed in its previous \c retro_run: from the \c local_tick
++ * of that run's frame-start advance or, in a run that finished a frame saved
++ * inside an advance, from the tick that frame started at, to its frame-end
++ * publish. The port's tick at the frame edge is the one its frame-end publish
++ * gave; in a \c retro_run that finishes a frame saved inside an advance, the
++ * tick that frame started at, which the session state holds; and otherwise,
++ * in the first \c retro_run after a change of numbering (\c retro_unserialize
++ * or \c retro_reset), the \c local_tick of its frame-start advance. A change
++ * of numbering keeps the span; a hold does not. There is no such span, and
++ * no request is bounded by the frame end, in the first \c retro_run after
++ * the port is attached, after a hold of its console ends or after a
++ * \c retro_run with no frame-end publish, unless a session state loaded
++ * since then restored the span.
++ *
++ * The call returns when the request, bounded in these two ways, can be
++ * granted. It never returns early for a message, and its grant is never short
++ * of the request so bounded. The frame-end publish, whose \c request_tick is
++ * its \c local_tick, asks for nothing and returns without waiting. The call
++ * returns #RETRO_LINK_UNBOUNDED when the port is not attached, is cabled to
++ * nothing or has been released. A release (see
++ * #RETRO_ENVIRONMENT_GET_LINK_INTERFACE) is the one case in which the call
++ * returns before its request is granted.
++ *
++ * After every return of this call, and before it emulates further, a core
++ * takes the messages off the port's queue until none can be handed out (see
++ * \c retro_link_recv_t and \c retro_link_peek_t), whether or not a wake flag
++ * was reported. Messages become receivable as grants pass their landing ticks,
++ * so any return may have made some receivable.
++ *
++ * The call may take arbitrarily long to return, measured in host time or in
++ * frames the user sees. Until it returns the frontend may run other consoles
++ * on the same thread, and it calls no entry point of this core, except
++ * \c retro_serialize_size and \c retro_serialize of a core that set
++ * #RETRO_LINK_SAVE_IN_ADVANCE, on the thread that runs its entry points while
++ * the advance waits; those make no link call.
++ *
++ * The grant depends only on the ticks the running consoles have published and
++ * on which consoles are held, with no wall-clock input and no timeout.
++ * Consoles that are running are always in step: whether or not the bus is idle
++ * (see \c idle_ticks of \c retro_link_port_info), a port's grant never passes
++ * the promise of a peer whose console is running, except a peer whose core has
++ * detached it. A held console counts as silent, so a running console's advance
++ * waits only for the other running consoles (see \c retro_link_detach_t for a
++ * port whose peers are all silent). Ticks of different clock rates compare as
++ * instants on the session's timeline (see
++ * #RETRO_ENVIRONMENT_GET_LINK_INTERFACE); a bound taken onto another clock
++ * rounds down, so no grant passes it, and a landing tick rounds up, so no
++ * message lands before its instant. A port whose tick at its console's current
++ * frame edge the frontend does not know (in the first \c retro_run after an
++ * attach, after \c retro_unserialize, \c retro_reset or a hold, or after a
++ * \c retro_run with no frame-end publish) bounds every peer's grant at that
++ * edge's instant until its frame-start advance gives the tick. The tick is
++ * known in a \c retro_run that finishes a frame saved inside an advance: the
++ * session state holds it.
++ *
++ * @param handle The handle returned by \c retro_link_attach_t.
++ * @param local_tick Where the core is now on this port's clock, counted as
++ * above for an instruction in progress.
++ * @param safe_tick The port's promise: the core will send nothing on this port
++ * stamped before this tick. Must be at least \c local_tick. A promise is never
++ * lowered: the frontend keeps the highest value published and ignores a lower
++ * one. Peers cannot advance past \c local_tick unless \c safe_tick is ahead of
++ * it.
++ * @param request_tick How far the core is asking to advance. Never past the
++ * port's promise, which is \c safe_tick or a higher value published earlier,
++ * and never past the port's frame-end tick, as above.
++ * @param[out] wake_flags If non-\c NULL, receives the \c RETRO_LINK_WAKE_*
++ * reports for this return and those left pending by earlier advances that did
++ * not ask. Each membership change is reported once; a release is reported on
++ * every call that asks. \c NULL asks for no reports and changes nothing else:
++ * the call returns at the same point with the same grant, and the reports
++ * stay pending.
++ * @return The tick this core may advance to, or #RETRO_LINK_UNBOUNDED. It
++ * never exceeds \c request_tick unless \c local_tick or a previous grant
++ * already stood further on, and is never less than either. It is short of
++ * \c request_tick only where the request passed the port's promise, the port's
++ * frame-end tick or, in \c retro_link_advance_multi_t, the earliest promise
++ * among the entries, and was granted as if it were the lowest of the bounds it
++ * passed. A previous grant of #RETRO_LINK_UNBOUNDED is not a tick and does not
++ * count as one here.
++ */
++typedef uint64_t (RETRO_CALLCONV *retro_link_advance_t)(retro_link_port_t *handle,
++      uint64_t local_tick, uint64_t safe_tick, uint64_t request_tick,
++      uint32_t *wake_flags);
++
++/**
++ * One entry of a core's port list, which tells the frontend about the core's
++ * ports before they attach. The list is an array of pointers to entries,
++ * ended by a \c NULL pointer.
++ *
++ * A core gives the list in the \c ports member of \c retro_link_interface when
++ * it calls #RETRO_ENVIRONMENT_GET_LINK_INTERFACE, and gives it again, by
++ * making that call again, when it changes. The frontend keeps its own copy of
++ * the list, strings included. What the core passes to \c retro_link_attach_t
++ * must match the list. A core that gives no list still works: the frontend
++ * learns its ports as they attach, each with \c max_ports, \c flags and
++ * \c idle_ticks 0, so none of them is on a shared medium.
++ */
++struct retro_link_port_info
++{
++   /** The core's port number, as passed to \c retro_link_attach_t. */
++   unsigned    port;
++   /**
++    * Names the emulated wire protocol, as passed to \c retro_link_attach_t,
++    * which says how ids are named. Must not be \c NULL.
++    */
++   const char *protocol_id;
++   /** A name for the port, for the frontend's menus. */
++   const char *desc;
++   /**
++    * Ticks of this port's clock per second of emulated time, as passed to
++    * \c retro_link_attach_t.
++    */
++   uint64_t    clock_rate;
++   /**
++    * The most ports a bus of this kind joins, this one included: 2 for a Game
++    * Boy cable, 4 for a Game Boy Advance cable. 0 for no limit below 255, the
++    * most ports any bus joins (their indexes run from 0 to 254, and
++    * #RETRO_LINK_BROADCAST is 0xFF); a larger value counts as 255. A port
++    * whose \c max_ports is 1 joins no bus.
++    *
++    * This bounds every bus the port joins, cabled or on a shared medium. When
++    * more ports would form one bus than the \c max_ports of one of them allows,
++    * the frontend takes them in the order of the session's consoles, then of
++    * port numbers, and lets each join only if the bus with it stays within the
++    * \c max_ports of every port on it. A port that leaves the bus keeps its
++    * place there for each port that still sees it as a silent member, until
++    * that port sees it go. A port that would take the place of a port whose
++    * console is inside a frame waits for a later frame edge of that console,
++    * chosen and recorded as for an attach made inside \c retro_run. A port
++    * left out is cabled to nothing
++    * (\c retro_link_peers_t returns -1 and its grant is #RETRO_LINK_UNBOUNDED)
++    * until a place frees at a later frame edge; its joining then is a
++    * membership change, reported as #RETRO_LINK_WAKE_TOPOLOGY.
++    */
++   unsigned    max_ports;
++   /**
++    * \c RETRO_LINK_PORT_* bits. The frontend ignores the bits that the version
++    * it set in \c interface_version does not define.
++    */
++   unsigned    flags;
++   /**
++    * A hint: the quiet span, in ticks of this port's clock, after which the
++    * frontend may treat the port's bus as idle. 0 for the frontend's default.
++    *
++    * The frontend decides when a bus is \em idle: nothing on it is
++    * undelivered, and nothing has been sent on it for the quiet span. Idle
++    * changes no grant. It only permits the frontend to hold a console at a
++    * frame edge (see #RETRO_ENVIRONMENT_GET_LINK_INTERFACE), or to run one
++    * while its neighbours are held. A core must cope with a peer that is
++    * silent for any span of emulated time.
++    */
++   uint64_t    idle_ticks;
++};
++
++/**
++ * One port's entry in a \c retro_link_advance_multi_t call, which the core
++ * passes a pointer to. The core sets \c handle, \c local_tick, \c safe_tick,
++ * \c request_tick and \c wake_flags before every call; the call writes
++ * \c grant and \c wake_flags.
++ */
++struct retro_link_wait
++{
++   /** The port this entry is for. */
++   retro_link_port_t *handle;
++   /**
++    * Where the core is now on this port's clock, counted as
++    * \c retro_link_advance_t says for an instruction in progress.
++    */
++   uint64_t local_tick;
++   /** This port's promise, as \c safe_tick of \c retro_link_advance_t. */
++   uint64_t safe_tick;
++   /**
++    * How far the core is asking to advance on this port's clock. Bounded as
++    * \c request_tick of \c retro_link_advance_t is, and by the earliest
++    * promise among the call's entries (see \c retro_link_advance_multi_t).
++    */
++   uint64_t request_tick;
++   /**
++    * Written by the call: this port's grant, as \c retro_link_advance_t
++    * returns it. #RETRO_LINK_UNBOUNDED when the port is not attached, is
++    * cabled to nothing or has been released.
++    */
++   uint64_t grant;
++   /**
++    * On entry, #RETRO_LINK_WAKE_NONE asks for no reports, as a \c NULL
++    * \c wake_flags does in \c retro_link_advance_t; any other value asks for
++    * wake flags. On return, if the entry asked, the \c RETRO_LINK_WAKE_*
++    * reports for this port as that argument receives them, pending ones
++    * included; if it did not, #RETRO_LINK_WAKE_NONE, and they stay pending.
++    */
++   uint32_t wake_flags;
++};
++
++/**
++ * Advances every attached port of a core in one call. Each entry publishes its
++ * port's own local tick and promise and carries its own request, and receives
++ * its own grant and wake flags. What \c retro_link_advance_t says of how a
++ * request is bounded and granted, of the instruction in progress, of the
++ * release, of how long the call may take, of what a grant depends on and of
++ * the wake flags holds here for each entry.
++ *
++ * One more bound applies here. No entry's \c request_tick passes the earliest
++ * promise among the call's entries, the promises and the request being
++ * compared as instants of emulated time. The earliest promise counts only the
++ * entries not granted #RETRO_LINK_UNBOUNDED. The frontend grants a request
++ * beyond that instant as if it were at it. Otherwise the core whose port holds
++ * the lowest promise on one bus could be waiting on another of its ports.
++ *
++ * The call returns when every entry's request, so bounded, can be granted. It
++ * never returns early for a message, and no entry's grant is short of its
++ * request so bounded. The core then runs as far as the smallest headroom among
++ * the entries, the headroom of an entry being the emulated time from its
++ * \c local_tick to its \c grant. An entry granted #RETRO_LINK_UNBOUNDED sets
++ * no limit.
++ *
++ * After every return of this call, and before it emulates further, the core
++ * takes the messages off the queue of every port listed until none can be
++ * handed out, whether or not a wake flag was reported for that port (see
++ * \c retro_link_advance_t).
++ *
++ * A core with more than one attached port advances them only with this call,
++ * never one at a time: a core waiting on one bus could not answer the consoles
++ * waiting for it on another.
++ *
++ * @param[in,out] waits An array of \c count pointers, one to an entry for
++ * each port the core has attached, each port exactly once. A port listed twice
++ * is the core's error, and the result is unspecified.
++ * @param count The number of pointers in \c waits. With 0 the call returns at
++ * once.
++ */
++typedef void (RETRO_CALLCONV *retro_link_advance_multi_t)(
++      struct retro_link_wait *const *waits, unsigned count);
++
++/**
++ * Returns the next message on this port's queue without removing it.
++ *
++ * The message is the one \c retro_link_recv_t would take next: the same order
++ * applies, and a message is returned only once its landing tick is below the
++ * port's grant.
++ *
++ * The pointer returned points into memory the frontend owns. The core reads
++ * the payload there and neither writes to it nor frees it. The pointer stays
++ * valid until the next \c recv_msg, \c peek, \c advance or \c advance_multi
++ * call on this port, or until \c retro_run returns, whichever comes first.
++ *
++ * A \c retro_link_recv_t call with a \c NULL \c buf discards the message this
++ * call returned.
++ *
++ * @param handle The handle returned by \c retro_link_attach_t.
++ * @param[out] tick The landing tick: when the event lands, on this port's
++ * clock. Not written when \c NULL.
++ * @param[out] from The sender's index on the bus, in the membership this port
++ * saw at the instant the sender stood at when it sent or, if this port did
++ * not see the sender then, in the membership it saw when the message
++ * landed. Not written when \c NULL.
++ * @param[out] len The payload's length in bytes. 0 when there is no message to
++ * return. Not written when \c NULL.
++ * @return The payload, or \c NULL when there is no message to return. A
++ * message whose payload is empty gives a pointer that is not \c NULL, with
++ * nothing to read there, so the return alone says whether there is a message.
++ */
++typedef const void *(RETRO_CALLCONV *retro_link_peek_t)(
++      retro_link_port_t *handle, uint64_t *tick, unsigned *from, size_t *len);
++
++/**
++ * The link interface, exchanged through #RETRO_ENVIRONMENT_GET_LINK_INTERFACE.
++ * The core sets \c interface_version, \c ports and \c flags. The frontend sets
++ * \c interface_version again and fills in the function pointers. Every member
++ * below belongs to version 1. A later version only appends members to this
++ * struct, to \c retro_link_port_info and to \c retro_link_wait, and the
++ * frontend reads and writes only the members of the version it set.
++ */
++struct retro_link_interface
++{
++   /**
++    * Set by the core to #RETRO_LINK_INTERFACE_VERSION before the call. Set by
++    * the frontend to the version it provides, which is never higher.
++    */
++   unsigned interface_version;
++   /**
++    * Set by the core: its port list, an array of pointers to entries ended by
++    * a \c NULL pointer, or \c NULL for none. See \c retro_link_port_info.
++    */
++   const struct retro_link_port_info *const *ports;
++   /**
++    * Set by the core: its core flags, #RETRO_LINK_SAVE_IN_ADVANCE or 0. The
++    * frontend ignores the bits that the version it set in
++    * \c interface_version does not define, so that version tells the core
++    * which of its bits count.
++    */
++   unsigned flags;
++   /** Attach a port. */
++   retro_link_attach_t  attach;
++   /** Detach a port. */
++   retro_link_detach_t  detach;
++   /** Who else is on this port's bus. */
++   retro_link_peers_t   peers;
++   /** Queue a payload for a peer. */
++   retro_link_send_t    send_msg;
++   /** Take the next payload off the queue. */
++   retro_link_recv_t    recv_msg;
++   /** Publish a position, ask how far to run. */
++   retro_link_advance_t advance;
++   /** The same for every attached port in one call. */
++   retro_link_advance_multi_t advance_multi;
++   /** Look at the next payload without taking it. */
++   retro_link_peek_t          peek;
++};
++
++#endif /* RETRO_ENVIRONMENT_GET_LINK_INTERFACE */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LIBRETRO_LINK_H__ */
+diff --git a/src/platform/libretro/link_gb.c b/src/platform/libretro/link_gb.c
+new file mode 100644
+index 000000000..8285a21c5
+--- /dev/null
++++ b/src/platform/libretro/link_gb.c
+@@ -0,0 +1,280 @@
++/* Copyright (c) 2026 Multitap
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++#include "link_gb.h"
++
++#include <mgba/internal/gb/gb.h>
++#include <mgba/internal/gb/io.h>
++
++#define GB_LINK_MESSAGE_SIZE 8
++#define GB_LINK_STATE 1
++#define GB_LINK_CLOCK 2
++#define GB_LINK_FLAG_ARMED 1
++#define GB_LINK_FLAG_FAST 2
++#define GB_LINK_FLAG_VERDICT 4
++#define GB_LINK_FLAG_TOOK 8
++#define GB_LINK_NUMBER_MASK 0xFFFFFFu
++
++#define GB_LINK_XFER_NORMAL 8192
++#define GB_LINK_XFER_FAST 256
++
++/* How far ahead a console promises to send nothing, which is how late each
++ * message lands and how often the consoles meet. The clocking end finds the
++ * other re-armed only if the game leaves about two horizons and an interrupt
++ * between two bytes (Pokémon leaves about 2600 ticks), and the consoles run
++ * on two OS threads, where a meeting is costly: a cable in use promises 512
++ * (64 after a FAST transfer), an idle one 2048. The values of the SameBoy
++ * driver. */
++#define GB_LINK_HORIZON_IN_USE 512
++#define GB_LINK_HORIZON_FAST 64
++#define GB_LINK_HORIZON_IDLE 2048
++/* The cable counts as in use for an eighth of a second after a clock. */
++#define GB_LINK_IN_USE_HOLD 1048576
++
++static struct GB* _gb(struct GBLinkSIO* sio) {
++	return sio->d.p->p;
++}
++
++static bool _inUse(struct GBLinkSIO* sio) {
++	return sio->clockSeen && LinkPortNow(sio->port) - sio->lastClock < GB_LINK_IN_USE_HOLD;
++}
++
++static uint64_t _horizon(void* context) {
++	struct GBLinkSIO* sio = context;
++	if (sio->fastSeen) {
++		return GB_LINK_HORIZON_FAST;
++	}
++	return _inUse(sio) ? GB_LINK_HORIZON_IN_USE : GB_LINK_HORIZON_IDLE;
++}
++
++static void _wireFull(struct GBLinkSIO* sio, uint8_t kind, uint8_t sb, uint8_t flags, uint8_t taken,
++                      uint32_t number) {
++	uint8_t message[GB_LINK_MESSAGE_SIZE] = { 0 };
++	message[0] = kind;
++	message[1] = (uint8_t) (sio->port->index >= 0 ? sio->port->index : 0);
++	message[2] = sb;
++	message[3] = flags;
++	message[4] = taken;
++	message[5] = number & 0xFF;
++	message[6] = (number >> 8) & 0xFF;
++	message[7] = (number >> 16) & 0xFF;
++	LinkPortSend(sio->port, LinkPortCommit(sio->port), RETRO_LINK_BROADCAST, message, sizeof(message));
++}
++
++static void _wire(struct GBLinkSIO* sio, uint8_t kind, uint8_t sb, uint8_t flags) {
++	_wireFull(sio, kind, sb, flags, 0, 0);
++}
++
++static void _desync(uint32_t number) {
++	mLOG(GB_SIO, WARN, "Link cable: desync at transfer %u", (unsigned) number);
++}
++
++/* A transfer running: this console clocking one (SC enabled on the internal
++ * clock), or shifting a peer's clock in. */
++static bool _busy(struct GBLinkSIO* sio, uint8_t sc) {
++	return sio->d.p->remainingBits > 0 || (GBRegisterSCIsEnable(sc) && GBRegisterSCIsShiftClock(sc));
++}
++
++/* A STATE when what a peer would read changed. sb and sc as they are now,
++ * which inside a register write is the value being written. */
++static void _publishState(struct GBLinkSIO* sio, uint8_t sb, uint8_t sc) {
++	uint8_t flags = 0;
++	uint8_t out;
++	if (!LinkPortOnBus(sio->port)) {
++		sio->published = false;
++		return;
++	}
++	if (!LinkPortCanSend(sio->port)) {
++		return;
++	}
++	if (GBRegisterSCIsEnable(sc) && !GBRegisterSCIsShiftClock(sc) && !_busy(sio, sc)) {
++		flags |= GB_LINK_FLAG_ARMED;
++	}
++	out = (flags & GB_LINK_FLAG_ARMED) ? sb : 0xFF;
++	if (sio->published && out == sio->lastSb && flags == sio->lastFlags) {
++		return;
++	}
++	sio->lastSb = out;
++	sio->lastFlags = flags;
++	sio->published = true;
++	_wire(sio, GB_LINK_STATE, out, flags);
++}
++
++/* Shifts a peer's clock in, from now: mGBA's own serial event shifts the byte
++ * in, one bit per period, and raises the interrupt after the eighth. Its
++ * period is in CPU cycles, doubled at normal speed. */
++static void _shiftIn(struct GBLinkSIO* sio, uint8_t sb, bool fast, uint8_t sc) {
++	struct GBSIO* gbSio = sio->d.p;
++	struct GB* gb = _gb(sio);
++	int32_t bitTicks = (int32_t) ((fast ? GB_LINK_XFER_FAST : GB_LINK_XFER_NORMAL) / 8);
++	sio->clockReady = false;
++	sio->fastSeen = fast;
++	gbSio->pendingSB = sb;
++	gbSio->remainingBits = 8;
++	gbSio->period = bitTicks / (2 - gb->doubleSpeed);
++	mTimingDeschedule(&gb->timing, &gbSio->event);
++	mTimingSchedule(&gb->timing, &gbSio->event, bitTicks);
++	_publishState(sio, gb->memory.io[GB_REG_SB], sc);
++}
++
++/* A peer's clock without a verdict: taken if this console is armed on the
++ * external clock within the transfer's length, else dropped. sc as it is
++ * now. */
++static void _takeClock(struct GBLinkSIO* sio, uint8_t sc) {
++	uint64_t now = LinkPortNow(sio->port);
++	uint64_t length;
++	if (!sio->clockReady || now < sio->clockAt || _busy(sio, sc)) {
++		return;
++	}
++	length = sio->clockFast ? GB_LINK_XFER_FAST : GB_LINK_XFER_NORMAL;
++	if (!GBRegisterSCIsEnable(sc) || GBRegisterSCIsShiftClock(sc)) {
++		if (now > sio->clockAt + length) {
++			sio->clockReady = false;
++		}
++		return;
++	}
++	_shiftIn(sio, sio->clockSb, sio->clockFast, sc);
++}
++
++/* A peer's clock with a verdict, at its stamp: shifted in exactly when the
++ * clocking end counted this console as armed. */
++static void _followVerdict(struct GBLinkSIO* sio, const uint8_t* data) {
++	uint8_t sc = _gb(sio)->memory.io[GB_REG_SC];
++	bool took = (data[3] & GB_LINK_FLAG_TOOK) != 0;
++	uint32_t number = (uint32_t) data[5] | ((uint32_t) data[6] << 8) | ((uint32_t) data[7] << 16);
++	uint32_t expected = took ? ((sio->transferNumber + 1) & GB_LINK_NUMBER_MASK) : sio->transferNumber;
++	sio->clockReady = false;
++	if (sio->numberSynced && number != expected) {
++		_desync(number);
++	}
++	sio->transferNumber = number;
++	sio->numberSynced = true;
++	if (!took) {
++		return;
++	}
++	if (!GBRegisterSCIsEnable(sc) || GBRegisterSCIsShiftClock(sc) || sio->d.p->remainingBits > 0) {
++		/* Counted as armed, and not armed: the ends disagree. */
++		_desync(number);
++		return;
++	}
++	_shiftIn(sio, data[2], (data[3] & GB_LINK_FLAG_FAST) != 0, sc);
++}
++
++static void _applyMessage(void* context, const struct LinkPortMessage* message) {
++	struct GBLinkSIO* sio = context;
++	const uint8_t* data = message->data;
++	if (message->len != GB_LINK_MESSAGE_SIZE || !LinkPortOnBus(sio->port)) {
++		return;
++	}
++	if (data[0] == GB_LINK_STATE) {
++		sio->peerSb = data[2];
++		sio->peerArmed = (data[3] & GB_LINK_FLAG_ARMED) != 0;
++	} else if (data[0] == GB_LINK_CLOCK) {
++		sio->lastClock = message->tick;
++		sio->clockSeen = true;
++		sio->clockReady = true;
++		sio->clockAt = message->tick;
++		sio->clockSb = data[2];
++		sio->clockFast = (data[3] & GB_LINK_FLAG_FAST) != 0;
++		if (data[3] & GB_LINK_FLAG_VERDICT) {
++			_followVerdict(sio, data);
++		} else {
++			_takeClock(sio, _gb(sio)->memory.io[GB_REG_SC]);
++		}
++	}
++}
++
++static void _forgetPeer(struct GBLinkSIO* sio) {
++	sio->peerSb = 0xFF;
++	sio->peerArmed = false;
++	sio->published = false;
++	sio->clockReady = false;
++}
++
++static void _membership(void* context) {
++	struct GBLinkSIO* sio = context;
++	_forgetPeer(sio);
++	/* A new cable: the transfers are counted afresh. */
++	sio->transferNumber = 0;
++	sio->numberSynced = false;
++}
++
++static void _poll(void* context) {
++	struct GBLinkSIO* sio = context;
++	struct GB* gb;
++	if (!sio->d.p) {
++		return;
++	}
++	gb = _gb(sio);
++	_takeClock(sio, gb->memory.io[GB_REG_SC]);
++	_publishState(sio, gb->memory.io[GB_REG_SB], gb->memory.io[GB_REG_SC]);
++}
++
++static bool _init(struct GBSIODriver* driver) {
++	UNUSED(driver);
++	return true;
++}
++
++static void _deinit(struct GBSIODriver* driver) {
++	UNUSED(driver);
++}
++
++static void _writeSB(struct GBSIODriver* driver, uint8_t value) {
++	struct GBLinkSIO* sio = (struct GBLinkSIO*) driver;
++	_publishState(sio, value, _gb(sio)->memory.io[GB_REG_SC]);
++}
++
++static uint8_t _writeSC(struct GBSIODriver* driver, uint8_t value) {
++	struct GBLinkSIO* sio = (struct GBLinkSIO*) driver;
++	struct GB* gb = _gb(sio);
++	uint8_t sb = gb->memory.io[GB_REG_SB];
++	if (GBRegisterSCIsEnable(value) && GBRegisterSCIsShiftClock(value) && LinkPortOnBus(sio->port) &&
++	    LinkPortCanSend(sio->port)) {
++		/* This console clocks a transfer: mGBA has scheduled its bits, and
++		 * shifts in what the other end had in its register (an open line
++		 * reads 0xFF). */
++		/* The verdict, decided here once and sent with the clock: whether
++		 * the peer counts as armed, and the byte taken from it. */
++		bool took = sio->peerArmed;
++		uint8_t taken = took ? sio->peerSb : 0xFF;
++		uint8_t flags = GB_LINK_FLAG_VERDICT | (took ? GB_LINK_FLAG_TOOK : 0);
++		sio->fastSeen = sio->cgb && GBRegisterSCIsClockSpeed(value);
++		if (sio->fastSeen) {
++			flags |= GB_LINK_FLAG_FAST;
++		}
++		sio->lastClock = LinkPortNow(sio->port);
++		sio->clockSeen = true;
++		if (took) {
++			/* Consumed: the peer says ARMED again once it re-arms. */
++			sio->transferNumber = (sio->transferNumber + 1) & GB_LINK_NUMBER_MASK;
++			sio->peerArmed = false;
++		}
++		sio->numberSynced = true;
++		_wireFull(sio, GB_LINK_CLOCK, sb, flags, taken, sio->transferNumber);
++		driver->p->pendingSB = taken;
++	}
++	_takeClock(sio, value);
++	_publishState(sio, sb, value);
++	return value;
++}
++
++void GBLinkSIOCreate(struct GBLinkSIO* sio, struct LinkPort* port, bool cgb) {
++	memset(sio, 0, sizeof(*sio));
++	sio->d.init = _init;
++	sio->d.deinit = _deinit;
++	sio->d.writeSB = _writeSB;
++	sio->d.writeSC = _writeSC;
++	sio->port = port;
++	sio->cgb = cgb;
++	_forgetPeer(sio);
++}
++
++void GBLinkSIOProtocol(struct GBLinkSIO* sio, struct LinkPortProtocol* protocol) {
++	protocol->context = sio;
++	protocol->horizon = _horizon;
++	protocol->apply = _applyMessage;
++	protocol->membership = _membership;
++	protocol->poll = _poll;
++}
+diff --git a/src/platform/libretro/link_gb.h b/src/platform/libretro/link_gb.h
+new file mode 100644
+index 000000000..7086f019e
+--- /dev/null
++++ b/src/platform/libretro/link_gb.h
+@@ -0,0 +1,76 @@
++/* Copyright (c) 2026 Multitap
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++#ifndef LINK_GB_H
++#define LINK_GB_H
++
++/* The Game Boy link cable over the frontend's link bus, protocol "gb-sio" as
++ * RetroArch's libretro-common/link/PROTOCOLS.md defines it (Gambatte's), the
++ * same exchange as Multitap's SameBoy driver. Every message is 8 bytes,
++ * broadcast:
++ *   STATE (1): byte 2 = SB if ARMED else 0xFF, byte 3 bit 0 = ARMED (SC bit 7
++ *              set, external clock, no transfer running). Sent on change.
++ *   CLOCK (2): byte 2 = the byte the clocking end shifts out, byte 3 bit 1 =
++ *              FAST (the Game Boy Color's 262144 Hz rate).
++ * The end on the internal clock sends CLOCK as its transfer starts and shifts
++ * in the byte of the peer's last STATE. A peer ARMED once its clock reaches
++ * the CLOCK's stamp shifts in the CLOCK's byte over the transfer's length
++ * (8192 ticks, 256 when FAST); a CLOCK not taken within that is dropped. A
++ * tick is mGBA's own Game Boy cycle unit, 8388608 Hz.
++ *
++ * Multitap's addition, in CLOCK's reserved bytes, so that both ends follow
++ * one verdict, the clocking end's, never their own timing:
++ *   byte 3 bit 2 = VERDICT, bit 3 = TOOK (the clocking end counted the peer
++ *   as armed), byte 4 = the byte it took, bytes 5-7 = the transfer number
++ *   (little-endian, counting the transfers that took place).
++ * A peer receiving a VERDICT shifts the clock in exactly when TOOK is set, at
++ * the CLOCK's stamp, and never otherwise. A CLOCK without one (Gambatte's)
++ * follows the window above. A number out of step is logged as "Link cable:
++ * desync at transfer N". */
++
++#include <mgba-util/common.h>
++
++CXX_GUARD_START
++
++#include <mgba/internal/gb/sio.h>
++
++#include "link_port.h"
++
++struct GBLinkSIO {
++	struct GBSIODriver d;
++	struct LinkPort* port;
++	bool cgb;
++
++	/* The peer's serial register, from its last STATE that has landed. */
++	uint8_t peerSb;
++	bool peerArmed;
++	/* What this console said last, so a game polling SC doesn't flood the
++	 * wire. */
++	uint8_t lastSb;
++	uint8_t lastFlags;
++	bool published;
++
++	uint64_t lastClock;
++	bool clockSeen;
++	bool fastSeen;
++
++	/* A peer's CLOCK, waiting for this console to be armed. */
++	bool clockReady;
++	bool clockFast;
++	uint64_t clockAt;
++	uint8_t clockSb;
++
++	/* The running transfer number, the same at both ends once a VERDICT has
++	 * carried one. */
++	uint32_t transferNumber;
++	bool numberSynced;
++};
++
++void GBLinkSIOCreate(struct GBLinkSIO* sio, struct LinkPort* port, bool cgb);
++void GBLinkSIOProtocol(struct GBLinkSIO* sio, struct LinkPortProtocol* protocol);
++
++CXX_GUARD_END
++
++#endif
+diff --git a/src/platform/libretro/link_gba.c b/src/platform/libretro/link_gba.c
+new file mode 100644
+index 000000000..22004bf9a
+--- /dev/null
++++ b/src/platform/libretro/link_gba.c
+@@ -0,0 +1,686 @@
++/* Copyright (c) 2026 Multitap
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++#include "link_gba.h"
++
++#include <mgba/internal/gba/gba.h>
++#include <mgba/internal/gba/io.h>
++
++/* Message kinds, numbered as RetroXR/mgba numbers them (append only there:
++ * 6 and 7 are the GameCube lead's, on port "gba-joy", not carried here). */
++enum {
++	GBA_LINK_MODE = 1,
++	GBA_LINK_XFER_START = 2,
++	GBA_LINK_XFER_DATA = 3,
++	GBA_LINK_LINES = 4,
++	GBA_LINK_STATE_ACK = 5,
++	GBA_LINK_XFER_VERDICT = 8,
++};
++/* XFER_START's second word: a verdict, the slots it counts, the number. */
++#define GBA_LINK_VERDICT 0x80000000u
++#define GBA_LINK_SLOT_MASK 0xFu
++#define GBA_LINK_NUMBER_MASK 0x7FFFFFu
++#define GBA_LINK_MESSAGE_SIZE 12
++#define GBA_LINK_TOKEN_CARTRIDGE 0x80000000u
++#define GBA_LINK_TOKEN_FLAGS 0xC0000000u
++
++/* The horizon, in cycles: the consoles meet once every horizon.
++ *
++ * A multiplayer child latches its word when its clock reaches the transfer's
++ * start (its IRQ handler writes the next word after the previous transfer)
++ * and sends it stamped at most one horizon later, so the horizon stays below
++ * the shortest multiplayer transfer, 5755 cycles (two consoles at 115200
++ * baud).
++ *
++ * Normal mode's transfers are far shorter (256 cycles for 32 bits at 2 MHz,
++ * 64 for 8 bits), and a horizon below that would have the consoles meet
++ * every few dozen cycles. So a console on the external clock sends its word
++ * when it arms (start bit set), which is when a game has written it; a
++ * console clocking a transfer stamps its start one horizon after it wrote the
++ * start bit, so the word of a peer armed before that write lands first. That
++ * console counts the peers whose words have landed and says so in the START;
++ * a peer it didn't count stays armed for the next transfer, even if it armed
++ * before the clock reached it. */
++#define GBA_LINK_HORIZON 2048
++
++static void _write32(uint8_t* p, uint32_t value) {
++	p[0] = value & 0xFF;
++	p[1] = (value >> 8) & 0xFF;
++	p[2] = (value >> 16) & 0xFF;
++	p[3] = (value >> 24) & 0xFF;
++}
++
++static uint32_t _read32(const uint8_t* p) {
++	return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
++}
++
++static bool _carried(enum GBASIOMode mode) {
++	return mode == GBA_SIO_MULTI || mode == GBA_SIO_NORMAL_8 || mode == GBA_SIO_NORMAL_32;
++}
++
++static bool _onBus(const struct GBALinkSIO* sio) {
++	return sio->peers >= 2;
++}
++
++static struct GBA* _gba(struct GBALinkSIO* sio) {
++	return sio->d.p->p;
++}
++
++static void _sendTo(struct GBALinkSIO* sio, unsigned to, uint8_t kind, uint32_t a, uint32_t b) {
++	uint8_t message[GBA_LINK_MESSAGE_SIZE] = { 0 };
++	message[0] = kind;
++	message[1] = (uint8_t) sio->selfId;
++	_write32(&message[4], a);
++	_write32(&message[8], b);
++	LinkPortSend(sio->port, LinkPortCommit(sio->port), to, message, sizeof(message));
++}
++
++static void _send(struct GBALinkSIO* sio, uint8_t kind, uint32_t a, uint32_t b) {
++	_sendTo(sio, RETRO_LINK_BROADCAST, kind, a, b);
++}
++
++/* The token that rides with MODE and LINES, as RetroXR's driver builds it: a
++ * generation that changes with the bus, and whether a cartridge is in. */
++static uint32_t _token(struct GBALinkSIO* sio) {
++	uint32_t token = sio->generation & ~GBA_LINK_TOKEN_FLAGS;
++	if (_gba(sio)->memory.romSize > 0) {
++		token |= GBA_LINK_TOKEN_CARTRIDGE;
++	}
++	return token;
++}
++
++/* MODE and LINES, now if a message may be sent, else at the next stop. */
++static void _announce(struct GBALinkSIO* sio) {
++	if (!_onBus(sio) || !LinkPortCanSend(sio->port)) {
++		return;
++	}
++	if (sio->announceMode) {
++		sio->announceMode = false;
++		_send(sio, GBA_LINK_MODE, (uint32_t) sio->mode, _token(sio));
++	}
++	if (sio->announceLines) {
++		sio->announceLines = false;
++		_send(sio, GBA_LINK_LINES, sio->lines, _token(sio));
++	}
++}
++
++/* SIOCNT's "all GBAs ready", id and slave bits are driven by the cable, and a
++ * game reads them without writing SIOCNT. The ready line is pulled up, and no
++ * console here pulls it down: like mGBA with no cable, and like RetroXR's
++ * driver, which found that a console booted before its peers otherwise reads
++ * "not ready" once and keeps that answer. */
++static void _updateReady(struct GBALinkSIO* sio) {
++	struct GBASIO* gbaSio = sio->d.p;
++	if (!gbaSio || sio->mode != GBA_SIO_MULTI) {
++		return;
++	}
++	gbaSio->siocnt = GBASIOMultiplayerSetReady(gbaSio->siocnt, true);
++	gbaSio->rcnt = GBASIORegisterRCNTSetSd(gbaSio->rcnt, true);
++	gbaSio->siocnt = GBASIOMultiplayerSetId(gbaSio->siocnt, sio->selfId);
++	gbaSio->siocnt = GBASIOMultiplayerSetSlave(gbaSio->siocnt, sio->selfId || !_onBus(sio));
++}
++
++static bool _normalMode(const struct GBALinkSIO* sio) {
++	return sio->mode == GBA_SIO_NORMAL_8 || sio->mode == GBA_SIO_NORMAL_32;
++}
++
++/* Normal mode, external clock, start bit set: waiting for a peer's clock. */
++static bool _armed(const struct GBALinkSIO* sio, uint16_t siocnt) {
++	return _normalMode(sio) && GBASIONormalIsStart(siocnt) && !GBASIONormalGetSc(siocnt);
++}
++
++static uint32_t _nextNumber(uint32_t number) {
++	return (number + 1) & GBA_LINK_NUMBER_MASK;
++}
++
++static void _clearTransfer(struct GBALinkSIO* sio) {
++	sio->armedSent = false;
++	sio->verdict = false;
++	sio->clocker = -1;
++	sio->mask = 0;
++	sio->wordsSeen = 0;
++	memset(sio->words, 0xFF, sizeof(sio->words));
++}
++
++/* The word this console offers, from the register its mode sends from. */
++static uint32_t _localWord(struct GBALinkSIO* sio) {
++	struct GBA* gba = _gba(sio);
++	switch (sio->mode) {
++	case GBA_SIO_NORMAL_8:
++		return gba->memory.io[GBA_REG(SIODATA8)] & 0xFF;
++	case GBA_SIO_NORMAL_32:
++		return (uint32_t) gba->memory.io[GBA_REG(SIODATA32_LO)] |
++		       ((uint32_t) gba->memory.io[GBA_REG(SIODATA32_HI)] << 16);
++	default:
++		return gba->memory.io[GBA_REG(SIOMLT_SEND)];
++	}
++}
++
++static void _storeWord(struct GBALinkSIO* sio, unsigned index, uint32_t word) {
++	if (index >= MAX_GBAS) {
++		return;
++	}
++	sio->words[index] = word;
++	sio->wordsSeen |= 1u << index;
++}
++
++static void _desync(struct GBALinkSIO* sio, uint32_t number) {
++	UNUSED(sio);
++	mLOG(GBA_SIO, WARN, "Link cable: desync at transfer %u", (unsigned) number);
++}
++
++/* Normal mode: this console's word, sent when it arms, and again if the game
++ * changes it while armed. It carries the last transfer this console saw: the
++ * clocking console counts it only for the transfer after that one. */
++static void _sendArmedWord(struct GBALinkSIO* sio, uint16_t siocnt) {
++	uint32_t word;
++	if (!_armed(sio, siocnt) || !_onBus(sio) || !LinkPortCanSend(sio->port) || sio->transferActive) {
++		return;
++	}
++	word = _localWord(sio);
++	if (sio->armedSent && word == sio->armedWord) {
++		return;
++	}
++	sio->armedSent = true;
++	sio->armedWord = word;
++	_send(sio, GBA_LINK_XFER_DATA, word, sio->transferNumber);
++}
++
++/* mGBA finishes the transfer (registers, busy bit, interrupt) at finishTick. */
++static void _scheduleFinish(struct GBALinkSIO* sio, uint64_t finishTick) {
++	struct GBASIO* gbaSio = sio->d.p;
++	uint64_t now = LinkPortNow(sio->port);
++	int32_t delay = finishTick > now ? (int32_t) (finishTick - now) : 1;
++	sio->transferActive = true;
++	sio->finishTick = finishTick;
++	mTimingDeschedule(&gbaSio->p->timing, &gbaSio->completeEvent);
++	mTimingSchedule(&gbaSio->p->timing, &gbaSio->completeEvent, delay);
++}
++
++/* A transfer still in flight: one that its parent stopped (start bit written
++ * back to 0) has no completion left to wait for. */
++static bool _transferInFlight(struct GBALinkSIO* sio) {
++	return sio->transferActive && mTimingIsScheduled(&sio->d.p->p->timing, &sio->d.p->completeEvent);
++}
++
++/* A peer's XFER_START, at its landing tick, which is the transfer's start.
++ * With a verdict, this console takes part exactly when the clocking console
++ * counted it, whatever its own registers say now: both ends then move the
++ * same words. A START without one (RetroXR's driver) counts everyone. */
++static void _peerStart(struct GBALinkSIO* sio, unsigned from, uint32_t cycles, uint32_t info) {
++	struct GBASIO* gbaSio = sio->d.p;
++	struct GBA* gba = _gba(sio);
++	bool verdict = (info & GBA_LINK_VERDICT) != 0;
++	uint32_t mask = verdict ? (info & GBA_LINK_SLOT_MASK) : GBA_LINK_SLOT_MASK;
++	uint32_t number = (info >> 8) & GBA_LINK_NUMBER_MASK;
++	uint32_t self = 1u << sio->selfId;
++	uint32_t word;
++	if (verdict) {
++		if (sio->numberSynced && number != _nextNumber(sio->transferNumber)) {
++			_desync(sio, number);
++		}
++		sio->transferNumber = number;
++		sio->numberSynced = true;
++	}
++	if (cycles == 0 || cycles > GBA_ARM7TDMI_FREQUENCY || from >= MAX_GBAS) {
++		return;
++	}
++	if (sio->mode == GBA_SIO_MULTI) {
++		/* Only player 0 clocks a multiplayer transfer. */
++		if (sio->selfId == 0 || !(mask & self)) {
++			return;
++		}
++		gba->memory.io[GBA_REG(SIOMULTI0)] = 0xFFFF;
++		gba->memory.io[GBA_REG(SIOMULTI1)] = 0xFFFF;
++		gba->memory.io[GBA_REG(SIOMULTI2)] = 0xFFFF;
++		gba->memory.io[GBA_REG(SIOMULTI3)] = 0xFFFF;
++		gbaSio->siocnt = GBASIOMultiplayerFillBusy(gbaSio->siocnt);
++		gbaSio->rcnt = GBASIORegisterRCNTClearSc(gbaSio->rcnt);
++		/* The word is taken now, when the clock reaches it, as hardware
++		 * takes it: a child's IRQ handler writes its next word after the
++		 * previous transfer. */
++		_clearTransfer(sio);
++		sio->clocker = (int) from;
++		sio->verdict = verdict;
++		sio->mask = mask;
++		word = _localWord(sio);
++		_storeWord(sio, (unsigned) sio->selfId, word);
++		_send(sio, GBA_LINK_XFER_DATA, word, sio->transferNumber);
++		_scheduleFinish(sio, LinkPortNow(sio->port) + cycles);
++	} else if (_normalMode(sio)) {
++		if (verdict) {
++			if (!(mask & self)) {
++				/* Not counted: its word goes out again, for the next
++				 * transfer. */
++				sio->armedSent = false;
++				return;
++			}
++		} else if (!_armed(sio, gbaSio->siocnt)) {
++			return;
++		}
++		/* The clocking console's word lands right after this START, and the
++		 * words it took from the counted peers after that. */
++		_clearTransfer(sio);
++		sio->clocker = (int) from;
++		sio->verdict = verdict;
++		sio->mask = mask;
++		_scheduleFinish(sio, LinkPortNow(sio->port) + cycles);
++	} else if (verdict && (mask & self)) {
++		/* Counted while in another mode: the ends disagree. */
++		_desync(sio, number);
++	}
++}
++
++/* An XFER_DATA: a word of the transfer in flight, or in normal mode an armed
++ * peer's word for the next one. */
++static void _peerData(struct GBALinkSIO* sio, unsigned from, uint32_t word, uint32_t number) {
++	if (from >= MAX_GBAS) {
++		return;
++	}
++	if (sio->transferActive && (!sio->verdict || number == sio->transferNumber)) {
++		if (sio->mode == GBA_SIO_MULTI && (sio->mask & (1u << from))) {
++			_storeWord(sio, from, word);
++			return;
++		}
++		if (_normalMode(sio) && (int) from == sio->clocker) {
++			_storeWord(sio, from, word);
++			return;
++		}
++	}
++	if (_normalMode(sio) && number == sio->transferNumber) {
++		sio->candidates[from] = word;
++		sio->candidatesSeen |= 1u << from;
++	}
++}
++
++/* Normal mode: the word the clocking console took from a counted peer. */
++static void _peerVerdict(struct GBALinkSIO* sio, unsigned from, uint32_t word, uint32_t info) {
++	unsigned slot = info & 0xFF;
++	uint32_t number = (info >> 8) & GBA_LINK_NUMBER_MASK;
++	if (!sio->transferActive || (int) from != sio->clocker || slot >= MAX_GBAS) {
++		return;
++	}
++	if (number != sio->transferNumber || !(sio->mask & (1u << slot))) {
++		_desync(sio, number);
++		return;
++	}
++	_storeWord(sio, slot, word);
++}
++
++static void _applyMessage(void* context, const struct LinkPortMessage* message) {
++	struct GBALinkSIO* sio = context;
++	const uint8_t* data = message->data;
++	unsigned from = message->from;
++	if (message->len != GBA_LINK_MESSAGE_SIZE || !_onBus(sio)) {
++		return;
++	}
++	switch (data[0]) {
++	case GBA_LINK_MODE:
++		if (from < MAX_GBAS) {
++			sio->peerModes[from] = (enum GBASIOMode) _read32(&data[4]);
++			sio->peerModesSeen |= 1u << from;
++			_sendTo(sio, from, GBA_LINK_STATE_ACK, 1, _read32(&data[8]));
++		}
++		break;
++	case GBA_LINK_LINES:
++		if (from < MAX_GBAS) {
++			sio->peerLines[from] = (uint8_t) _read32(&data[4]);
++			sio->peerLinesSeen |= 1u << from;
++			_sendTo(sio, from, GBA_LINK_STATE_ACK, 2, _read32(&data[8]));
++		}
++		break;
++	case GBA_LINK_XFER_START:
++		_peerStart(sio, from, _read32(&data[4]), _read32(&data[8]));
++		break;
++	case GBA_LINK_XFER_DATA:
++		_peerData(sio, from, _read32(&data[4]), _read32(&data[8]) & GBA_LINK_NUMBER_MASK);
++		break;
++	case GBA_LINK_XFER_VERDICT:
++		_peerVerdict(sio, from, _read32(&data[4]), _read32(&data[8]));
++		break;
++	case GBA_LINK_STATE_ACK:
++	default:
++		/* This driver needs no acknowledgements: version 1 of the interface
++		 * delivers to every port on the bus, so nothing has to be repeated.
++		 * It still sends them for a peer that waits for them. */
++		break;
++	}
++}
++
++static void _forgetPeers(struct GBALinkSIO* sio) {
++	memset(sio->peerModes, 0, sizeof(sio->peerModes));
++	sio->peerModesSeen = 0;
++	memset(sio->peerLines, 0, sizeof(sio->peerLines));
++	sio->peerLinesSeen = 0;
++	++sio->generation;
++	sio->generation &= ~GBA_LINK_TOKEN_FLAGS;
++	if (!sio->generation) {
++		sio->generation = 1;
++	}
++}
++
++static void _membership(void* context) {
++	struct GBALinkSIO* sio = context;
++	struct LinkPort* port = sio->port;
++	if (port->index < 0 || port->count < 2 || port->count > MAX_GBAS || port->index >= MAX_GBAS) {
++		if (port->count > MAX_GBAS) {
++			mLOG(GBA_SIO, WARN, "Link: %u consoles on the cable; a GBA cable carries %i", port->count, MAX_GBAS);
++		}
++		sio->selfId = 0;
++		sio->peers = 0;
++	} else {
++		sio->selfId = port->index;
++		sio->peers = port->count;
++	}
++	/* Indexed by bus slot: what the slots said before is about other
++	 * consoles now. Everyone says it all again. */
++	_forgetPeers(sio);
++	/* A new cable: the transfers are counted afresh. */
++	sio->transferNumber = 0;
++	sio->numberSynced = false;
++	sio->candidatesSeen = 0;
++	sio->announceMode = true;
++	sio->announceLines = true;
++	if (sio->d.p) {
++		_updateReady(sio);
++	}
++	_announce(sio);
++}
++
++static void _poll(void* context) {
++	struct GBALinkSIO* sio = context;
++	_announce(sio);
++	if (sio->d.p) {
++		_sendArmedWord(sio, sio->d.p->siocnt);
++	}
++}
++
++static uint64_t _horizon(void* context) {
++	UNUSED(context);
++	return GBA_LINK_HORIZON;
++}
++
++/* The four general-purpose lines as the cable leaves them: SC and SD are
++ * shared and read low if any console pulls them low, SI reads the peer's SO.
++ * A line nobody drives floats high. As RetroXR's driver wires them. */
++static uint16_t _wireLines(struct GBALinkSIO* sio, uint16_t value) {
++	bool sc = true;
++	bool sd = true;
++	bool si = true;
++	unsigned i;
++	if (value & 0x10) {
++		sc = !!(value & 0x1);
++	}
++	if (value & 0x20) {
++		sd = !!(value & 0x2);
++	}
++	for (i = 0; i < MAX_GBAS; ++i) {
++		uint8_t peer;
++		if (!(sio->peerLinesSeen & (1u << i)) || (int) i == sio->selfId) {
++			continue;
++		}
++		peer = sio->peerLines[i];
++		if (peer & 0x10) {
++			sc = sc && (peer & 0x1);
++		}
++		if (peer & 0x20) {
++			sd = sd && (peer & 0x2);
++		}
++		if (peer & 0x80) {
++			si = si && (peer & 0x8);
++		}
++	}
++	if (!(value & 0x10)) {
++		value = (value & ~0x1) | (sc ? 0x1 : 0);
++	}
++	if (!(value & 0x20)) {
++		value = (value & ~0x2) | (sd ? 0x2 : 0);
++	}
++	if (!(value & 0x40)) {
++		value = (value & ~0x4) | (si ? 0x4 : 0);
++	}
++	return value;
++}
++
++static bool _init(struct GBASIODriver* driver) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	sio->mode = driver->p->mode;
++	_updateReady(sio);
++	return true;
++}
++
++static void _deinit(struct GBASIODriver* driver) {
++	UNUSED(driver);
++}
++
++static void _reset(struct GBASIODriver* driver) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	/* The reset button: this console's side of the wire starts over; the
++	 * cable and what the peers said stay. */
++	sio->transferActive = false;
++	_clearTransfer(sio);
++	sio->announceMode = true;
++	sio->announceLines = true;
++}
++
++static void _setMode(struct GBASIODriver* driver, enum GBASIOMode mode) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	sio->mode = mode;
++	sio->transferActive = false;
++	_clearTransfer(sio);
++	sio->announceMode = true;
++	_updateReady(sio);
++	_announce(sio);
++}
++
++static bool _handlesMode(struct GBASIODriver* driver, enum GBASIOMode mode) {
++	UNUSED(driver);
++	UNUSED(mode);
++	/* Every mode: GBASIOWriteSIOCNT asks deviceId and connectedDevices only
++	 * of a driver that handles the mode, and a game that reads "nobody
++	 * connected" in the mode it probes from never goes to multiplayer. */
++	return true;
++}
++
++static int _connectedDevices(struct GBASIODriver* driver) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	/* The other consoles on the cable, not counting this one. */
++	return _onBus(sio) ? (int) sio->peers - 1 : 0;
++}
++
++static int _deviceId(struct GBASIODriver* driver) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	return sio->selfId;
++}
++
++static uint16_t _writeSIOCNT(struct GBASIODriver* driver, uint16_t value) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	/* Alone in normal mode SI reads high, as with no driver at all. */
++	if (_normalMode(sio) && !_onBus(sio)) {
++		value = GBASIONormalFillSi(value);
++	}
++	_sendArmedWord(sio, value);
++	return value;
++}
++
++static uint16_t _writeRCNT(struct GBASIODriver* driver, uint16_t value) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	uint8_t lines = (uint8_t) (value & 0xFF);
++	if (lines != sio->lines) {
++		sio->lines = lines;
++		sio->announceLines = true;
++		_announce(sio);
++	}
++	if (!_onBus(sio)) {
++		return value;
++	}
++	return _wireLines(sio, value);
++}
++
++static bool _start(struct GBASIODriver* driver) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	uint64_t commit;
++	int32_t cycles;
++	uint32_t mask;
++	uint32_t number;
++	unsigned i;
++	if (!_carried(sio->mode) || !_onBus(sio) || !LinkPortCanSend(sio->port)) {
++		/* mGBA times it and the game reads an unanswered cable. */
++		return true;
++	}
++	if (sio->mode == GBA_SIO_MULTI && sio->selfId != 0) {
++		return false;
++	}
++	if (sio->mode != GBA_SIO_MULTI && !GBASIONormalGetSc(driver->p->siocnt)) {
++		/* On the external clock: armed, waiting for a peer's clock. */
++		return false;
++	}
++	if (_transferInFlight(sio)) {
++		mLOG(GBA_SIO, GAME_ERROR, "Link: transfer restarted while one is in flight");
++		return false;
++	}
++	cycles = GBASIOTransferCycles(sio->mode, driver->p->siocnt, (int) sio->peers - 1);
++	if (cycles <= 0) {
++		return true;
++	}
++	/* The verdict: which peers this transfer counts, decided here, once, and
++	 * sent to all of them. A multiplayer child counts if its last MODE that
++	 * landed says multiplayer; a normal-mode peer if its armed word for this
++	 * transfer has landed. */
++	mask = 1u << sio->selfId;
++	for (i = 0; i < sio->peers && i < MAX_GBAS; ++i) {
++		uint32_t bit = 1u << i;
++		if ((int) i == sio->selfId) {
++			continue;
++		}
++		if (sio->mode == GBA_SIO_MULTI) {
++			if ((sio->peerModesSeen & bit) && sio->peerModes[i] == GBA_SIO_MULTI) {
++				mask |= bit;
++			}
++		} else if (sio->candidatesSeen & bit) {
++			mask |= bit;
++		}
++	}
++	number = _nextNumber(sio->transferNumber);
++	_clearTransfer(sio);
++	sio->transferNumber = number;
++	sio->numberSynced = true;
++	sio->clocker = sio->selfId;
++	sio->verdict = true;
++	sio->mask = mask;
++	_storeWord(sio, (unsigned) sio->selfId, _localWord(sio));
++	/* The transfer starts one horizon ahead, where this console promised
++	 * its peers it might; the length rides in the body, a duration that means
++	 * the same on every clock. START first, then this console's word, then
++	 * in normal mode the words it took. */
++	commit = LinkPortCommit(sio->port);
++	_send(sio, GBA_LINK_XFER_START, (uint32_t) cycles, GBA_LINK_VERDICT | mask | (number << 8));
++	_send(sio, GBA_LINK_XFER_DATA, sio->words[sio->selfId], number);
++	if (sio->mode != GBA_SIO_MULTI) {
++		for (i = 0; i < MAX_GBAS; ++i) {
++			if ((int) i == sio->selfId || !(mask & (1u << i))) {
++				continue;
++			}
++			_storeWord(sio, i, sio->candidates[i]);
++			_send(sio, GBA_LINK_XFER_VERDICT, sio->candidates[i], i | (number << 8));
++		}
++		/* The words not counted were for this transfer: their senders send
++		 * them again, for the next. */
++		sio->candidatesSeen = 0;
++	}
++	_scheduleFinish(sio, commit + (uint64_t) cycles);
++	return false;
++}
++
++/* A slot's word at the transfer's end: a counted slot whose word is missing
++ * means the ends disagree. */
++static bool _counted(struct GBALinkSIO* sio, unsigned slot) {
++	uint32_t bit = 1u << slot;
++	if (!_onBus(sio) || slot >= MAX_GBAS || slot >= sio->peers || !(sio->mask & bit)) {
++		return false;
++	}
++	if (!(sio->wordsSeen & bit)) {
++		if (sio->verdict) {
++			_desync(sio, sio->transferNumber);
++		}
++		return false;
++	}
++	return true;
++}
++
++static void _finishMultiplayer(struct GBASIODriver* driver, uint16_t data[4]) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	unsigned i;
++	for (i = 0; i < 4; ++i) {
++		data[i] = _counted(sio, i) ? (uint16_t) sio->words[i] : 0xFFFF;
++	}
++	sio->transferActive = false;
++	_clearTransfer(sio);
++}
++
++/* Normal mode is SO to SI: a pair reads each other's word; a chain of more
++ * reads the console before it, and the head reads nothing. */
++static uint32_t _peerWord(struct GBALinkSIO* sio, uint32_t empty) {
++	unsigned other;
++	if (!_onBus(sio)) {
++		return empty;
++	}
++	if (sio->peers == 2) {
++		other = sio->selfId == 0 ? 1 : 0;
++	} else {
++		if (sio->selfId == 0) {
++			return empty;
++		}
++		other = (unsigned) sio->selfId - 1;
++	}
++	return _counted(sio, other) ? sio->words[other] : empty;
++}
++
++static uint8_t _finishNormal8(struct GBASIODriver* driver) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	uint8_t data = (uint8_t) _peerWord(sio, 0xFF);
++	sio->transferActive = false;
++	_clearTransfer(sio);
++	return data;
++}
++
++static uint32_t _finishNormal32(struct GBASIODriver* driver) {
++	struct GBALinkSIO* sio = (struct GBALinkSIO*) driver;
++	uint32_t data = _peerWord(sio, 0xFFFFFFFF);
++	sio->transferActive = false;
++	_clearTransfer(sio);
++	return data;
++}
++
++void GBALinkSIOCreate(struct GBALinkSIO* sio, struct LinkPort* port) {
++	memset(sio, 0, sizeof(*sio));
++	sio->d.init = _init;
++	sio->d.deinit = _deinit;
++	sio->d.reset = _reset;
++	sio->d.setMode = _setMode;
++	sio->d.handlesMode = _handlesMode;
++	sio->d.connectedDevices = _connectedDevices;
++	sio->d.deviceId = _deviceId;
++	sio->d.writeSIOCNT = _writeSIOCNT;
++	sio->d.writeRCNT = _writeRCNT;
++	sio->d.start = _start;
++	sio->d.finishMultiplayer = _finishMultiplayer;
++	sio->d.finishNormal8 = _finishNormal8;
++	sio->d.finishNormal32 = _finishNormal32;
++	sio->port = port;
++	sio->mode = (enum GBASIOMode) -1;
++	sio->generation = 1;
++	sio->announceMode = true;
++	sio->announceLines = true;
++	_clearTransfer(sio);
++}
++
++void GBALinkSIOProtocol(struct GBALinkSIO* sio, struct LinkPortProtocol* protocol) {
++	protocol->context = sio;
++	protocol->horizon = _horizon;
++	protocol->apply = _applyMessage;
++	protocol->membership = _membership;
++	protocol->poll = _poll;
++}
+diff --git a/src/platform/libretro/link_gba.h b/src/platform/libretro/link_gba.h
+new file mode 100644
+index 000000000..1f6b3f6b8
+--- /dev/null
++++ b/src/platform/libretro/link_gba.h
+@@ -0,0 +1,101 @@
++/* Copyright (c) 2026 Multitap
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++#ifndef LINK_GBA_H
++#define LINK_GBA_H
++
++/* The Game Boy Advance link cable over the frontend's link bus, protocol
++ * "gba-sio": multiplayer mode for up to four consoles, and normal mode (8 and
++ * 32 bits). One console per core instance, each on its own port; the bus in
++ * the frontend takes the place of mGBA's GBASIOLockstepCoordinator, which
++ * only joins consoles inside one program.
++ *
++ * The payloads are those of RetroXR/mgba's src/platform/libretro/sio_netlink.c
++ * (by Ryan McClelland, MPL-2.0), which defined "gba-sio" for RetroArch's
++ * libretro-common/link/PROTOCOLS.md. Every message is 12 bytes: byte 0 the
++ * kind, byte 1 the sender's index on the bus, bytes 4-7 and 8-11 two
++ * little-endian words.
++ *   MODE (1):       the SIO mode (mGBA's enum GBASIOMode), a state token.
++ *   XFER_START (2): stamped at the transfer's start; the transfer's length
++ *                   in cycles.
++ *   XFER_DATA (3):  the sender's word for the transfer. In normal mode a
++ *                   console on the external clock sends it when it arms.
++ *   LINES (4):      RCNT's low byte (the general-purpose lines), a token.
++ *   STATE_ACK (5):  1 for a MODE, 2 for LINES; the token acknowledged.
++ * Multitap's additions, in fields RetroXR's driver leaves at 0 and in a new
++ * kind, so that both ends of a transfer follow one verdict, the clocking
++ * console's, never their own timing:
++ *   XFER_START:     second word = VERDICT (bit 31) | the slots counted in the
++ *                   transfer (bits 0-3) | the transfer's number (bits 8-30).
++ *   XFER_DATA:      second word = the sender's transfer number: the transfer
++ *                   it belongs to, or in normal mode the last one it saw.
++ *   XFER_VERDICT (8, normal mode): the word the clocking console took from a
++ *                   counted peer; second word = slot | number << 8.
++ * Every console counts the transfers; a START whose number is not the next
++ * one is logged as "Link cable: desync at transfer N".
++ * Their driver was written for an earlier draft of the interface, which
++ * handed messages over on arrival; this one is written for version 1, where a
++ * message is applied at its landing tick. */
++
++#include <mgba-util/common.h>
++
++CXX_GUARD_START
++
++#include <mgba/internal/gba/sio.h>
++
++#include "link_port.h"
++
++struct GBALinkSIO {
++	struct GBASIODriver d;
++	struct LinkPort* port;
++
++	enum GBASIOMode mode;
++	int selfId;
++	unsigned peers;
++
++	/* What this console said last, and what is still to say: a MODE or
++	 * LINES that comes up outside retro_run waits for the next stop. */
++	uint8_t lines;
++	bool announceMode;
++	bool announceLines;
++	uint32_t generation;
++
++	enum GBASIOMode peerModes[MAX_GBAS];
++	uint32_t peerModesSeen;
++	uint8_t peerLines[MAX_GBAS];
++	uint32_t peerLinesSeen;
++
++	/* The transfer in flight, this console's half and its peers'. */
++	bool transferActive;
++	/* Normal mode on the external clock: the word sent when it armed. */
++	bool armedSent;
++	uint32_t armedWord;
++	uint64_t finishTick;
++
++	/* The running transfer number, the same on every console: the last
++	 * transfer started. Synced once a START has carried one. */
++	uint32_t transferNumber;
++	bool numberSynced;
++	/* The transfer in flight: who clocks it, whether its START carried a
++	 * verdict, and the slots the verdict counted. */
++	int clocker;
++	bool verdict;
++	uint32_t mask;
++	/* The words the transfer moves, by slot. */
++	uint32_t words[MAX_GBAS];
++	uint32_t wordsSeen;
++	/* Normal mode: the armed peers' words that landed since the last
++	 * transfer, which the clocking console counts at its start. */
++	uint32_t candidates[MAX_GBAS];
++	uint32_t candidatesSeen;
++};
++
++void GBALinkSIOCreate(struct GBALinkSIO* sio, struct LinkPort* port);
++/* The LinkPortProtocol hooks this driver gives the port. */
++void GBALinkSIOProtocol(struct GBALinkSIO* sio, struct LinkPortProtocol* protocol);
++
++CXX_GUARD_END
++
++#endif
+diff --git a/src/platform/libretro/link_port.c b/src/platform/libretro/link_port.c
+new file mode 100644
+index 000000000..3b2811dc4
+--- /dev/null
++++ b/src/platform/libretro/link_port.c
+@@ -0,0 +1,253 @@
++/* Copyright (c) 2026 Multitap
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++#include "link_port.h"
++
++#include <mgba/core/core.h>
++#include <mgba/core/log.h>
++
++mLOG_DECLARE_CATEGORY(LIBRETRO_LINK);
++mLOG_DEFINE_CATEGORY(LIBRETRO_LINK, "Libretro link", "libretro.link");
++
++static void _linkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
++
++static uint64_t _min(uint64_t a, uint64_t b) {
++	return a < b ? a : b;
++}
++
++static uint64_t _max(uint64_t a, uint64_t b) {
++	return a > b ? a : b;
++}
++
++bool LinkPortGetInterface(retro_environment_t environ, struct retro_link_interface* iface,
++                          const struct retro_link_port_info* const* ports) {
++	memset(iface, 0, sizeof(*iface));
++	iface->interface_version = RETRO_LINK_INTERFACE_VERSION;
++	iface->ports = ports;
++	if (!environ(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, iface)) {
++		memset(iface, 0, sizeof(*iface));
++		return false;
++	}
++	return true;
++}
++
++uint64_t LinkPortNow(struct LinkPort* port) {
++	int32_t raw = mTimingCurrentTime(port->timing);
++	int32_t delta;
++	if (!port->haveRaw) {
++		port->haveRaw = true;
++		port->lastRaw = raw;
++		return port->now;
++	}
++	/* Unsigned subtraction read as signed: the wrap of the int32 counter is
++	 * just another step forward. Called at least once a frame, far more often
++	 * than it would take to wrap. */
++	delta = (int32_t) ((uint32_t) raw - (uint32_t) port->lastRaw);
++	port->lastRaw = raw;
++	if (delta > 0) {
++		port->now += (uint64_t) delta;
++	}
++	return port->now;
++}
++
++void LinkPortReanchor(struct LinkPort* port) {
++	port->haveRaw = false;
++}
++
++bool LinkPortCanSend(const struct LinkPort* port) {
++	return port->handle && port->inRun;
++}
++
++bool LinkPortOnBus(const struct LinkPort* port) {
++	return port->handle && port->index >= 0 && port->count >= 2;
++}
++
++uint64_t LinkPortCommit(struct LinkPort* port) {
++	uint64_t commit = LinkPortNow(port) + port->protocol.horizon(port->protocol.context);
++	return _max(commit, port->promise);
++}
++
++void LinkPortSend(struct LinkPort* port, uint64_t tick, unsigned to, const void* data, size_t len) {
++	if (!LinkPortCanSend(port)) {
++		return;
++	}
++	port->iface->send_msg(port->handle, tick, to, data, len);
++}
++
++static void _readMembership(struct LinkPort* port) {
++	unsigned count = 0;
++	port->index = port->iface->peers(port->handle, &count);
++	port->count = port->index >= 0 ? count : 0;
++	port->protocol.membership(port->protocol.context);
++}
++
++static void _receiveAll(struct LinkPort* port) {
++	while (true) {
++		struct LinkPortMessage* message;
++		uint8_t buffer[LINK_PORT_MAX_MESSAGE];
++		uint64_t tick = 0;
++		unsigned from = 0;
++		size_t len = sizeof(buffer);
++		if (!port->iface->recv_msg(port->handle, &tick, &from, buffer, &len)) {
++			if (len == 0) {
++				return;
++			}
++			/* Longer than any message of ours: discarded. */
++			port->iface->recv_msg(port->handle, NULL, NULL, NULL, NULL);
++			continue;
++		}
++		if (port->pendingCount >= LINK_PORT_MAX_PENDING) {
++			/* Dropped rather than applied early, which would depend on when it
++			 * arrived. No peer of ours sends that much within one horizon. */
++			mLOG(LIBRETRO_LINK, WARN, "Link: message queue full, one dropped");
++			continue;
++		}
++		/* Messages come out in landing order, and each drain only hands out
++		 * messages that land at or after the previous grant, so appending
++		 * keeps the queue in order. */
++		message = &port->pending[port->pendingCount];
++		++port->pendingCount;
++		message->tick = tick;
++		message->from = from;
++		message->len = len;
++		memcpy(message->data, buffer, len);
++	}
++}
++
++static void _advance(struct LinkPort* port, uint64_t local, bool frameEndPublish) {
++	uint64_t frameEnd = port->frameStart + port->span;
++	uint64_t request;
++	uint32_t wake = RETRO_LINK_WAKE_NONE;
++	if (frameEndPublish) {
++		port->promise = _max(port->promise, local);
++		request = local;
++	} else {
++		uint64_t horizon = port->protocol.horizon(port->protocol.context);
++		port->promise = _max(port->promise, local + horizon);
++		request = _min(local + horizon, frameEnd);
++	}
++	port->grant = port->iface->advance(port->handle, local, port->promise, request, &wake);
++	if (wake & RETRO_LINK_WAKE_DETACHED) {
++		/* Released: the session is shutting down or loading a state. Run
++		 * freely to the frame's end. */
++		port->index = -1;
++		port->count = 0;
++		port->protocol.membership(port->protocol.context);
++	} else if (wake & RETRO_LINK_WAKE_TOPOLOGY) {
++		_readMembership(port);
++	}
++	_receiveAll(port);
++}
++
++/* What has landed by now, between two instructions. */
++static void _applyDue(struct LinkPort* port) {
++	uint64_t now = LinkPortNow(port);
++	while (port->pendingCount > 0 && port->pending[0].tick <= now) {
++		struct LinkPortMessage message = port->pending[0];
++		--port->pendingCount;
++		memmove(&port->pending[0], &port->pending[1], sizeof(port->pending[0]) * port->pendingCount);
++		port->protocol.apply(port->protocol.context, &message);
++	}
++}
++
++/* The next stop: the grant, the next landing, or the frame's end. */
++static void _schedule(struct LinkPort* port) {
++	uint64_t now = LinkPortNow(port);
++	uint64_t target = port->frameStart + port->span;
++	uint64_t delta;
++	if (port->grant != RETRO_LINK_UNBOUNDED) {
++		target = _min(target, port->grant);
++	}
++	if (port->pendingCount > 0) {
++		target = _min(target, port->pending[0].tick);
++	}
++	delta = target > now ? target - now : 1;
++	if (delta > INT32_MAX) {
++		delta = INT32_MAX;
++	}
++	mTimingDeschedule(port->timing, &port->event);
++	mTimingSchedule(port->timing, &port->event, (int32_t) delta);
++}
++
++static void _linkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
++	struct LinkPort* port = context;
++	uint64_t frameEnd = port->frameStart + port->span;
++	UNUSED(timing);
++	UNUSED(cyclesLate);
++	if (!port->inFrame) {
++		return;
++	}
++	_applyDue(port);
++	/* Past the grant (an instruction or a DMA may finish beyond it): counts
++	 * as stopped at the grant. */
++	while (port->grant != RETRO_LINK_UNBOUNDED && LinkPortNow(port) >= port->grant && port->grant < frameEnd) {
++		_advance(port, port->grant, false);
++		_applyDue(port);
++	}
++	port->protocol.poll(port->protocol.context);
++	if (LinkPortNow(port) < frameEnd) {
++		_schedule(port);
++	}
++}
++
++bool LinkPortAttach(struct LinkPort* port, const struct retro_link_interface* iface, unsigned number,
++                    const char* protocolId, uint64_t clockRate, uint64_t span, struct mTiming* timing,
++                    const struct LinkPortProtocol* protocol) {
++	memset(port, 0, sizeof(*port));
++	if (!iface || !iface->attach) {
++		return false;
++	}
++	port->handle = iface->attach(number, protocolId, clockRate);
++	if (!port->handle) {
++		mLOG(LIBRETRO_LINK, WARN, "Link: the frontend refused port %u (%s)", number, protocolId);
++		return false;
++	}
++	port->iface = iface;
++	port->timing = timing;
++	port->protocol = *protocol;
++	port->span = span;
++	port->grant = RETRO_LINK_UNBOUNDED;
++	port->event.context = port;
++	port->event.name = "Libretro link";
++	port->event.callback = _linkEvent;
++	port->event.priority = 0x7F;
++	_readMembership(port);
++	mLOG(LIBRETRO_LINK, INFO, "Link: port %u attached (%s), %s", number, protocolId,
++	     LinkPortOnBus(port) ? "a peer is plugged in" : "nothing plugged in yet");
++	return true;
++}
++
++void LinkPortDetach(struct LinkPort* port) {
++	if (!port->handle) {
++		return;
++	}
++	mTimingDeschedule(port->timing, &port->event);
++	port->iface->detach(port->handle);
++	port->handle = NULL;
++	port->index = -1;
++	port->count = 0;
++}
++
++void LinkPortRunFrame(struct LinkPort* port, struct mCore* core) {
++	uint64_t frameEnd = port->frameStart + port->span;
++	port->inRun = true;
++	port->inFrame = true;
++	LinkPortNow(port);
++	/* The frame-start advance, at the edge. Whatever the last frame ran past
++	 * its end (port->now beyond frameStart) is carried into this one. */
++	_advance(port, port->frameStart, false);
++	_applyDue(port);
++	port->protocol.poll(port->protocol.context);
++	_schedule(port);
++	while (LinkPortNow(port) < frameEnd) {
++		core->runLoop(core);
++	}
++	mTimingDeschedule(port->timing, &port->event);
++	port->inFrame = false;
++	/* The frame-end publish: asks for nothing, returns at once. */
++	_advance(port, frameEnd, true);
++	port->frameStart = frameEnd;
++	port->inRun = false;
++}
+diff --git a/src/platform/libretro/link_port.h b/src/platform/libretro/link_port.h
+new file mode 100644
+index 000000000..041e5dbc3
+--- /dev/null
++++ b/src/platform/libretro/link_port.h
+@@ -0,0 +1,126 @@
++/* Copyright (c) 2026 Multitap
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++#ifndef LINK_PORT_H
++#define LINK_PORT_H
++
++/* One link port of this console on the frontend's link bus
++ * (RETRO_ENVIRONMENT_GET_LINK_INTERFACE, experimental; libretro_link.h,
++ * interface version 1 as RetroArch pull request #20167 defines it).
++ *
++ * This is the part every wire protocol shares: the port's clock (mGBA's own
++ * cycle counter, which is 16777216 Hz on a GBA and 8388608 Hz on a Game Boy,
++ * exactly the clocks "gba-sio" and "gb-sio" use), the advances the interface
++ * asks for, and a queue that applies each message at its landing tick, between
++ * two instructions, never when it is received. link_gba.c and link_gb.c put a
++ * serial port on top.
++ *
++ * While the port is attached every retro_run covers one fixed span of emulated
++ * time, one video frame's worth of cycles, instead of running to a vblank: the
++ * interface asks for it, and it is what lets two consoles meet at every frame
++ * edge. The picture shown is the last video frame that finished within it. */
++
++#include <mgba-util/common.h>
++
++CXX_GUARD_START
++
++#include <mgba/core/timing.h>
++
++#include "libretro.h"
++#include "libretro_link.h"
++
++struct mCore;
++
++#define LINK_PORT_MAX_MESSAGE 16
++#define LINK_PORT_MAX_PENDING 64
++
++struct LinkPortMessage {
++	uint64_t tick;
++	unsigned from;
++	size_t len;
++	uint8_t data[LINK_PORT_MAX_MESSAGE];
++};
++
++/* What a wire protocol gives the port. Every hook is called on the core's
++ * thread, inside retro_run or an attach. */
++struct LinkPortProtocol {
++	void* context;
++	/* How far ahead of itself this console promises to send nothing, in
++	 * ticks. Every message it sends lands at least that late, and the consoles
++	 * meet once every horizon. */
++	uint64_t (*horizon)(void* context);
++	/* A message at its landing tick (or right after the instruction that
++	 * passed it). */
++	void (*apply)(void* context, const struct LinkPortMessage* message);
++	/* The bus changed (index and count in struct LinkPort). May come
++	 * outside retro_run, at the attach, where nothing may be sent. */
++	void (*membership)(void* context);
++	/* At every stop of the port inside retro_run (the frame start, each
++	 * grant, each landing): a protocol publishes here what it couldn't send
++	 * outside retro_run, or what changed without telling it. */
++	void (*poll)(void* context);
++};
++
++struct LinkPort {
++	const struct retro_link_interface* iface;
++	retro_link_port_t* handle;
++	struct mTiming* timing;
++	struct mTimingEvent event;
++	struct LinkPortProtocol protocol;
++
++	/* The clock: mGBA's cycle counter is an int32 that wraps (and starts over
++	 * at a reset), so it is accumulated into a 64-bit tick here. */
++	uint64_t now;
++	int32_t lastRaw;
++	bool haveRaw;
++
++	uint64_t span;
++	uint64_t frameStart;
++	uint64_t promise;
++	uint64_t grant;
++	bool inFrame;
++	/* Inside retro_run, the only place messages may be sent. */
++	bool inRun;
++
++	int index;
++	unsigned count;
++
++	struct LinkPortMessage pending[LINK_PORT_MAX_PENDING];
++	unsigned pendingCount;
++};
++
++/* retro_init: asks the frontend for the interface. False: no link bus. */
++bool LinkPortGetInterface(retro_environment_t environ, struct retro_link_interface* iface,
++                          const struct retro_link_port_info* const* ports);
++
++/* retro_load_game, after the console's reset: attaches the port. span: the
++ * cycles of one retro_run (one video frame). */
++bool LinkPortAttach(struct LinkPort* port, const struct retro_link_interface* iface, unsigned number,
++                    const char* protocolId, uint64_t clockRate, uint64_t span, struct mTiming* timing,
++                    const struct LinkPortProtocol* protocol);
++void LinkPortDetach(struct LinkPort* port);
++
++/* After a reset or a loaded state: mGBA's counter jumped, the tick doesn't. */
++void LinkPortReanchor(struct LinkPort* port);
++
++/* retro_run: one span, with the frame-start advance, the advances at every
++ * grant and the frame-end publish. runLoop is the core's. */
++void LinkPortRunFrame(struct LinkPort* port, struct mCore* core);
++
++/* Where the console stands, in ticks of the port's clock. */
++uint64_t LinkPortNow(struct LinkPort* port);
++/* The earliest tick this console may send at: its horizon ahead, and never
++ * before what it has promised. */
++uint64_t LinkPortCommit(struct LinkPort* port);
++/* Broadcast (to = RETRO_LINK_BROADCAST) or to one index, stamped at tick. */
++void LinkPortSend(struct LinkPort* port, uint64_t tick, unsigned to, const void* data, size_t len);
++/* Inside retro_run: a message may be sent now. */
++bool LinkPortCanSend(const struct LinkPort* port);
++/* On a bus with at least one peer. */
++bool LinkPortOnBus(const struct LinkPort* port);
++
++CXX_GUARD_END
++
++#endif
