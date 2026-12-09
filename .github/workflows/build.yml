@@ -189,8 +189,8 @@ jobs:
   # runs scripts/build-core.sh <core> web from its deps/cores). Built here so a
   # core that stops building for the web shows up in this repo first. Not in
   # the release: piccolo builds them itself, with the emsdk it pins.
-  # The cores with a web build: core.cfg web=<pad> (piccolo\'s Play builds
-  # every one of them from this repository\'s main); scripts/changed-cores.sh
+  # The cores with a web build: core.cfg web=<pad> (piccolo's Play builds
+  # every one of them from this repository's main); scripts/changed-cores.sh
   # picks those that changed.
   web:
     name: ${{ matrix.core }} (web)
