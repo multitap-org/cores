@@ -2353,12 +2353,12 @@ index 000000000..3b2811dc4
 +	return a > b ? a : b;
 +}
 +
-+bool LinkPortGetInterface(retro_environment_t environ, struct retro_link_interface* iface,
++bool LinkPortGetInterface(retro_environment_t environment, struct retro_link_interface* iface,
 +                          const struct retro_link_port_info* const* ports) {
 +	memset(iface, 0, sizeof(*iface));
 +	iface->interface_version = RETRO_LINK_INTERFACE_VERSION;
 +	iface->ports = ports;
-+	if (!environ(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, iface)) {
++	if (!environment(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, iface)) {
 +		memset(iface, 0, sizeof(*iface));
 +		return false;
 +	}
@@ -2683,7 +2683,7 @@ index 000000000..041e5dbc3
 +};
 +
 +/* retro_init: asks the frontend for the interface. False: no link bus. */
-+bool LinkPortGetInterface(retro_environment_t environ, struct retro_link_interface* iface,
++bool LinkPortGetInterface(retro_environment_t environment, struct retro_link_interface* iface,
 +                          const struct retro_link_port_info* const* ports);
 +
 +/* retro_load_game, after the console's reset: attaches the port. span: the
