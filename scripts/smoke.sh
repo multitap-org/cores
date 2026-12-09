@@ -69,6 +69,12 @@ case "$smoke" in
         python3 "$repo_root/smoke/md.py" "$work/md.md"
         content="$work/md.md"
         ;;
+    nds)
+        work="$repo_root/build/smoke"
+        mkdir -p "$work"
+        python3 "$repo_root/smoke/nds.py" "$work/nds.nds"
+        content="$work/nds.nds"
+        ;;
     dos)
         work="$repo_root/build/smoke"
         mkdir -p "$work"

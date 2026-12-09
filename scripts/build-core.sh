@@ -37,6 +37,27 @@ git -C "$src" init -q
 git -C "$src" fetch -q --depth 1 "$repo" "$commit"
 git -C "$src" checkout -q FETCH_HEAD
 
+# The libraries a core's own build would download (cores/<core>/deps.cfg:
+# "<folder> <repository> <commit>" per line), fetched at their pinned commits
+# into multitap-deps/<folder> and committed, so the source archive below holds
+# everything that gets built and build.sh never goes to the network. Before
+# the patches, which may change them too.
+deps_cfg="$repo_root/cores/$core/deps.cfg"
+if [ -f "$deps_cfg" ]; then
+    grep -v '^#' "$deps_cfg" | while read -r dep_dir dep_repo dep_commit; do
+        [ -n "$dep_dir" ] || continue
+        dep="$src/multitap-deps/$dep_dir"
+        mkdir -p "$dep"
+        git -C "$dep" init -q
+        git -C "$dep" fetch -q --depth 1 "$dep_repo" "$dep_commit" || die "can't fetch $dep_repo $dep_commit"
+        git -C "$dep" checkout -q FETCH_HEAD
+        rm -rf "$dep/.git"
+    done
+    git -C "$src" add -f multitap-deps
+    git -C "$src" -c user.name=multitap -c user.email=cores@multitap.invalid \
+        commit -q -m "Multitap: the libraries of deps.cfg"
+fi
+
 # Our patches (cores/<core>/*.patch, in name order), committed so the source
 # archive below is exactly what gets built.
 patches=$(ls "$repo_root/cores/$core/"*.patch 2>/dev/null || true)
