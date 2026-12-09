@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       cores: ${{ steps.pick.outputs.cores }}
+      windows: ${{ steps.pick.outputs.windows }}
       web: ${{ steps.pick.outputs.web }}
     steps:
       - uses: actions/checkout@v4
@@ -82,11 +83,11 @@ jobs:
   windows:
     name: ${{ matrix.core }} (Windows x86_64)
     needs: changes
-    if: needs.changes.outputs.cores != '[]'
+    if: needs.changes.outputs.windows != '[]'
     strategy:
       fail-fast: false
       matrix:
-        core: ${{ fromJSON(needs.changes.outputs.cores) }}
+        core: ${{ fromJSON(needs.changes.outputs.windows) }}
     runs-on: windows-latest
     defaults:
       run:
@@ -239,7 +240,11 @@ jobs:
   release:
     name: GitHub Release
     needs: [changes, linux, windows, android]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # windows is skipped when every changed core has core.cfg windows=no.
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      && needs.linux.result == 'success' && needs.android.result == 'success'
+      && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
       contents: write

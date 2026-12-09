@@ -2,8 +2,10 @@
 # Which cores the CI builds: only those whose folder changed.
 #   scripts/changed-cores.sh <base commit> <head commit>
 #   scripts/changed-cores.sh all
-# Prints two lines for $GITHUB_OUTPUT, JSON arrays of core names:
-#   cores=[...]   the cores to build for Linux, Windows and Android
+# Prints three lines for $GITHUB_OUTPUT, JSON arrays of core names:
+#   cores=[...]   the cores to build for Linux and Android
+#   windows=[...] those of them that also build for Windows (all but
+#                 core.cfg windows=no)
 #   web=[...]     those of them that also get a web build (core.cfg web=)
 #
 # A change under cores/<core>/ builds that core. A change anywhere else
@@ -36,14 +38,20 @@ json_array() {
 }
 
 print_outputs() {
+    windows=""
     web=""
     for core in "$@"; do
+        if ! grep -q '^windows=no$' "$repo_root/cores/$core/core.cfg" 2>/dev/null; then
+            windows="$windows $core"
+        fi
         if grep -q '^web=' "$repo_root/cores/$core/core.cfg" 2>/dev/null; then
             web="$web $core"
         fi
     done
     # shellcheck disable=SC2086
     echo "cores=$(json_array "$@")"
+    # shellcheck disable=SC2086
+    echo "windows=$(json_array $windows)"
     # shellcheck disable=SC2086
     echo "web=$(json_array $web)"
 }
