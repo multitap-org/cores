@@ -2,10 +2,13 @@
 # Which cores the CI builds: only those whose folder changed.
 #   scripts/changed-cores.sh <base commit> <head commit>
 #   scripts/changed-cores.sh all
-# Prints three lines for $GITHUB_OUTPUT, JSON arrays of core names:
-#   cores=[...]   the cores to build for Linux and Android
+# Prints four lines for $GITHUB_OUTPUT, JSON arrays:
+#   cores=[...]   the cores to build for Linux
 #   windows=[...] those of them that also build for Windows (all but
 #                 core.cfg windows=no)
+#   android=[...] the Android builds of them, {"core":...,"abi":...}: every
+#                 ABI in common.sh's android_abis, or only core.cfg's
+#                 android_abis= (a space-separated list) when it has one
 #   web=[...]     those of them that also get a web build (core.cfg web=)
 #
 # A change under cores/<core>/ builds that core. A change anywhere else
@@ -40,11 +43,21 @@ json_array() {
 print_outputs() {
     windows=""
     web=""
+    android=""
     for core in "$@"; do
-        if ! grep -q '^windows=no$' "$repo_root/cores/$core/core.cfg" 2>/dev/null; then
+        cfg="$repo_root/cores/$core/core.cfg"
+        if ! grep -q '^windows=no$' "$cfg" 2>/dev/null; then
             windows="$windows $core"
         fi
-        if grep -q '^web=' "$repo_root/cores/$core/core.cfg" 2>/dev/null; then
+        abis=$(cfg_get "$cfg" android_abis)
+        for abi in ${abis:-$android_abis}; do
+            case " $android_abis " in
+                *" $abi "*) ;;
+                *) die "$cfg: unknown Android ABI $abi" ;;
+            esac
+            android="$android${android:+,}{\"core\":\"$core\",\"abi\":\"$abi\"}"
+        done
+        if grep -q '^web=' "$cfg" 2>/dev/null; then
             web="$web $core"
         fi
     done
@@ -52,6 +65,7 @@ print_outputs() {
     echo "cores=$(json_array "$@")"
     # shellcheck disable=SC2086
     echo "windows=$(json_array $windows)"
+    echo "android=[$android]"
     # shellcheck disable=SC2086
     echo "web=$(json_array $web)"
 }

@@ -22,6 +22,7 @@ jobs:
     outputs:
       cores: ${{ steps.pick.outputs.cores }}
       windows: ${{ steps.pick.outputs.windows }}
+      android: ${{ steps.pick.outputs.android }}
       web: ${{ steps.pick.outputs.web }}
     steps:
       - uses: actions/checkout@v4
@@ -139,14 +140,18 @@ jobs:
           name: ${{ matrix.core }}-windows-x86_64
           path: dist/
 
+  # Every ABI piccolo's APK carries: arm64-v8a, armeabi-v7a (TVs and phones
+  # with a 32-bit system), x86_64 (Chromebooks, emulators). A core that can't
+  # build for one has core.cfg android_abis=<the ones it can>
+  # (scripts/changed-cores.sh leaves it out of the others).
   android:
-    name: ${{ matrix.core }} (Android arm64-v8a)
+    name: ${{ matrix.core }} (Android ${{ matrix.abi }})
     needs: changes
-    if: needs.changes.outputs.cores != '[]'
+    if: needs.changes.outputs.android != '[]'
     strategy:
       fail-fast: false
       matrix:
-        core: ${{ fromJSON(needs.changes.outputs.cores) }}
+        include: ${{ fromJSON(needs.changes.outputs.android) }}
     runs-on: ubuntu-24.04
     env:
       NDK_VERSION: r30
@@ -176,14 +181,14 @@ jobs:
           rm ndk.zip
 
       - name: Build
-        run: ANDROID_NDK_ROOT=~/ndk/android-ndk-$NDK_VERSION scripts/build-core.sh ${{ matrix.core }} android
+        run: ANDROID_NDK_ROOT=~/ndk/android-ndk-$NDK_VERSION scripts/build-core.sh ${{ matrix.core }} android-${{ matrix.abi }}
 
-      - name: Check (arm64, 16 KB pages)
-        run: scripts/smoke.sh ${{ matrix.core }} android
+      - name: Check (${{ matrix.abi }}, 16 KB pages)
+        run: scripts/smoke.sh ${{ matrix.core }} android-${{ matrix.abi }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.core }}-android-arm64-v8a
+          name: ${{ matrix.core }}-android-${{ matrix.abi }}
           path: dist/
 
   # The web: static archives piccolo's browser build links in (its web/build-core.sh
@@ -243,7 +248,8 @@ jobs:
     # windows is skipped when every changed core has core.cfg windows=no.
     if: >-
       !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-      && needs.linux.result == 'success' && needs.android.result == 'success'
+      && needs.linux.result == 'success'
+      && (needs.android.result == 'success' || needs.android.result == 'skipped')
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:

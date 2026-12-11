@@ -1,23 +1,28 @@
 #!/bin/sh
 # Builds one core for one platform:
 #   scripts/build-core.sh <core> <platform>
-#   platform: linux (this machine's arch), windows (from MSYS2 UCRT64), android (arm64-v8a),
-#             web (Emscripten: a static archive for piccolo's browser build)
-# Output: dist/<platform>/<file>_libretro.<ext> (+ .sha256), the core's license
-# as dist/<platform>/<file>-LICENSE (core.cfg license_file, default LICENSE),
+#   platform: linux (this machine's arch), windows (from MSYS2 UCRT64),
+#             android-arm64-v8a, android-armeabi-v7a, android-x86_64
+#             ("android" alone: arm64-v8a), web (Emscripten: a static archive
+#             for piccolo's browser build)
+# Output: dist/<dir>/<file>_libretro.<ext> (+ .sha256), <dir> being the
+# platform, or android-<abi> for Android; the core's license as
+# dist/<dir>/<file>-LICENSE (core.cfg license_file, default LICENSE),
 # and the exact source as dist/source/<file>-<commit>.tar.gz (the source offer
 # for GPL cores).
 #
 # The core's source is fetched at the commit in cores/<core>/core.cfg, our
 # patches applied (cores/<core>/*.patch), and built by cores/<core>/build.sh, which gets in its environment:
-#   PLATFORM, LIB_EXT, OUT (file to write), TOOLS_DIR, HOST_CC, JOBS, REPO_ROOT,
-#   and CC/CXX/AR/CFLAGS/CXXFLAGS/LDFLAGS for the target (see toolchain.sh).
+#   PLATFORM (linux, windows, android, web), ANDROID_ABI and ANDROID_TARGET
+#   (android only: the ABI, and clang's target with the API level), LIB_EXT,
+#   OUT (file to write), TOOLS_DIR, HOST_CC, JOBS, REPO_ROOT, and
+#   CC/CXX/AR/CFLAGS/CXXFLAGS/LDFLAGS for the target (see toolchain.sh).
 set -eu
 . "$(dirname "$0")/common.sh"
 
 [ $# -eq 2 ] || die "usage: build-core.sh <core> <platform>"
 core=$1
-platform=$2
+platform_parse "$2"
 cfg="$repo_root/cores/$core/core.cfg"
 [ -f "$cfg" ] || die "no $cfg"
 
@@ -30,7 +35,7 @@ tools=$(cfg_get "$cfg" tools)
 
 # Source at the pinned commit (a fresh copy every time: no leftovers from an
 # earlier build or another platform).
-src="$repo_root/build/src/$core-$platform"
+src="$repo_root/build/src/$core-$DIST_NAME"
 rm -rf "$src"
 mkdir -p "$src"
 git -C "$src" init -q
@@ -74,13 +79,13 @@ git -C "$src" archive --format=tar.gz --prefix="$file-$commit/" \
     -o "$repo_root/dist/source/$file-$commit.tar.gz" HEAD
 
 . "$repo_root/scripts/toolchain.sh"
-toolchain_setup "$platform"
+export PLATFORM ANDROID_ABI
+toolchain_setup "$PLATFORM"
 
-out_dir="$repo_root/dist/$platform"
+out_dir="$repo_root/dist/$DIST_NAME"
 mkdir -p "$out_dir"
-export PLATFORM="$platform"
 export REPO_ROOT="$repo_root"
-export LIB_EXT=$(lib_ext "$platform")
+export LIB_EXT=$(lib_ext "$PLATFORM")
 export OUT="$out_dir/${file}_libretro.$LIB_EXT"
 export TOOLS_DIR="$repo_root/build/host-tools"
 export JOBS=$(jobs_count)

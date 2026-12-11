@@ -6,27 +6,35 @@
 # system (smoke/<smoke>.asm or .py); every frame must produce video. smoke=none:
 # a core that runs without content (SET_SUPPORT_NO_GAME), 300 frames of it alone. smoke=load:
 # no content of ours (a BIOS is needed, ...), the core is only loaded and inited.
-# android: can't run here; checks it's an arm64 ELF with 16 KB aligned segments.
+# android-<abi> ("android" alone: arm64-v8a): can't run here; checks it's an
+# ELF for that ABI with 16 KB aligned segments.
 set -eu
 . "$(dirname "$0")/common.sh"
 
 [ $# -eq 2 ] || die "usage: smoke.sh <core> <platform>"
 core=$1
-platform=$2
+platform_parse "$2"
+platform=$PLATFORM
 cfg="$repo_root/cores/$core/core.cfg"
 file=$(cfg_get "$cfg" file)
 smoke=$(cfg_get "$cfg" smoke)
-lib="$repo_root/dist/$platform/${file}_libretro.$(lib_ext "$platform")"
+lib="$repo_root/dist/$DIST_NAME/${file}_libretro.$(lib_ext "$platform")"
 [ -f "$lib" ] || die "no $lib (build it first)"
 
 if [ "$platform" = android ]; then
     readelf=$(command -v llvm-readelf || command -v readelf) || die "no readelf"
-    "$readelf" -h "$lib" | grep -q 'AArch64' || die "$lib isn't arm64"
+    # readelf's name for the ABI's machine (llvm-readelf and binutils' agree).
+    case "$ANDROID_ABI" in
+        arm64-v8a)   machine='AArch64' ;;
+        armeabi-v7a) machine='ARM$' ;;
+        x86_64)      machine='X86-64' ;;
+    esac
+    "$readelf" -h "$lib" | grep 'Machine:' | grep -q "$machine" || die "$lib isn't $ANDROID_ABI"
     # Every LOAD segment aligned to 16 KB (0x4000) or more (Align is the last column).
     for align in $("$readelf" -lW "$lib" | awk '$1 == "LOAD" { print $NF }'); do
         [ "$(printf '%d' "$align")" -ge 16384 ] || die "$lib has a LOAD segment aligned to $align (< 16 KB)"
     done
-    echo "ok: $lib is arm64 with 16 KB aligned segments"
+    echo "ok: $lib is $ANDROID_ABI with 16 KB aligned segments"
     exit 0
 fi
 
