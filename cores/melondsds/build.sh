@@ -6,7 +6,8 @@
 #
 # Renderers: Linux and Windows get the software renderer plus OpenGL and the
 # compute renderer (GL 4.3). Android: software only (melonDS DS turns OpenGL
-# off there; melonDS has no OpenGL ES renderer). JIT on (arm64 and x86_64).
+# off there; melonDS has no OpenGL ES renderer). JIT on where melonDS has
+# one (arm64, x86_64); off on Android armeabi-v7a.
 set -eu
 
 if [ -n "${CMAKE_TOOLCHAIN_FILE:-}" ]; then
@@ -18,11 +19,9 @@ deps="$PWD/multitap-deps"
 if command -v cygpath >/dev/null 2>&1; then
     deps=$(cygpath -m "$deps")
 fi
-# Android: the toolchain file names the target for C and C++ only; melonDS's
-# arm64 JIT has assembly, which would otherwise be assembled for the host.
-asm=""
-if [ "$PLATFORM" = android ]; then
-    asm="-DCMAKE_ASM_COMPILER_TARGET=aarch64-linux-android28"
+jit=""
+if [ "${ANDROID_ABI:-}" = armeabi-v7a ]; then
+    jit="-DENABLE_JIT=OFF"
 fi
 sources=""
 for name in melonDS libretro-common embed-binaries glm libslirp pntr fmt yamc span-lite date zlib; do
@@ -36,7 +35,7 @@ cmake -S . -B build-libretro -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DFETCHCONTENT_FULLY_DISCONNECTED=ON $sources \
     "-DCMAKE_MODULE_PATH=$deps/melonDS/cmake;$deps/embed-binaries/cmake" \
-    -DBUILD_TESTING=OFF -DTRACY_ENABLE=OFF $asm
+    -DBUILD_TESTING=OFF -DTRACY_ENABLE=OFF $jit
 cmake --build build-libretro --target melondsds_libretro -j "$JOBS"
 
 # melonDS DS names its Android library melondsds_libretro_android.so.
