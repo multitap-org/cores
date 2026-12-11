@@ -18,6 +18,11 @@ before building and part of the source archive).
   start page instead of its systems).
 - `cores/<core>/*.patch`: our changes to the core (Multitap's API additions,
   `libretro_extensions.h` from host-libretro), applied in name order.
+- `cores/<core>/deps.cfg` (only some cores): the libraries a core's own build
+  would download (melonDS DS's CMake fetches eleven), one per line with its
+  repository and pinned commit. `build-core.sh` fetches them into
+  `multitap-deps/` inside the source before the patches, so the source archive
+  holds everything built and the build never goes to the network.
 - `cores/<core>/build.sh`: how the core is built (the toolchain comes from
   `scripts/toolchain.sh`).
 - `scripts/build-core.sh <core> <linux|windows|android|web>`: fetches the source at
