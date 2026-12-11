@@ -496,7 +496,7 @@ index 000000000..0afcde60d
 +#include <mgba/internal/gb/sio.h>
 +#include "libretro.h"
 +
-+#define RETRO_ENVIRONMENT_EXT_GET_DIRECT_LINK (RETRO_ENVIRONMENT_PRIVATE | 0x4D04)
++#define RETRO_ENVIRONMENT_EXT_GET_DIRECT_LINK (RETRO_ENVIRONMENT_PRIVATE | 0x4D07)
 +
 +struct retro_ext_direct_link {
 +	const char* protocol;   /* the core fills it: "gb-sio" */
