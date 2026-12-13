@@ -1,0 +1,13 @@
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 624af53..4cbaf0f 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -1772,7 +1772,7 @@ static std::string gb_NetworkClientAddr;
+ 
+ void retro_get_system_info(struct retro_system_info *info)
+ {
+-   info->library_name = "Gambatte";
++   info->library_name = "Gambatte Link";
+ #ifndef GIT_VERSION
+ #define GIT_VERSION ""
+ #endif
