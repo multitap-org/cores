@@ -1,0 +1,823 @@
+From a075b2e7b8e28a24110073fa1c14935aae45ba9a Mon Sep 17 00:00:00 2001
+From: Ryan McClelland <rymcclel@gmail.com>
+Date: Thu, 22 Oct 2026 20:52:03 +0700
+Subject: [PATCH 2/2] libretro: ngp-sio link cable over the link interface
+
+NeoPop stubs system_comms_*, so a game never sees the other end of the
+cable. mednafen/ngp/link.c puts SIO0 on the frontend's link bus
+(RETRO_ENVIRONMENT_GET_LINK_INTERFACE) as protocol "ngp-sio", timed in
+TLCS-900H ticks (6.144 MHz) and rendezvousing every four scanlines. Bytes
+are paced at 19200 8N1. The core always attaches at load and, uncabled,
+runs free, so there is no core option.
+
+Getting commercial games to link needed four more fixes:
+- A received byte raises its interrupt once. The scanline hook peeked,
+  so the first byte came in again on every line and the rest never
+  arrived.
+- Queued bytes act as the BIOS receive buffer: they stay until
+  COMGETDATA takes them. COMRECIVESTATUS now returns a real count, not
+  a bool.
+- INTRX0 is interrupt 11 (0x6FE4) and INTTX0 is 12 (0x6FE8). NeoPop had
+  them swapped. A game's own writes to SC0BUF are now sent, and raise
+  INTTX0 once the byte has gone. reset_memory() is kept off the wire.
+- 0xB2 carries the cable's handshake: a write sets this machine's /RTS,
+  and a read returns the peer's /RTS as /CTS. Each change crosses the
+  wire as its own message.
+
+The savestate gains two optional sections: SIO (SC0BUF and COMMStatus,
+which NeoPop never saved and a cabled game touches every byte) and LINK
+(inbox, RTS queue, pacing, own clock), with bus-clock stamps saved
+relative to now so a load into a bus that has moved on keeps what was in
+flight as far ahead as it was.
+
+Verified in RetroXR with two machines on one cable: Gals' Fighters,
+Fatal Fury F-Contact, Bust-A-Move Pocket, KOF R-1 and R-2, SNK vs.
+Capcom: Match of the Millennium, The Last Blade, Magical Drop Pocket
+and Sonic Pocket Adventure.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015jDaz88NGyzbvVfqqMEgJx
+---
+ Makefile.common          |   1 +
+ libretro.c               |  11 ++
+ mednafen/ngp/biosHLE.c   |  15 +-
+ mednafen/ngp/interrupt.c |  20 +-
+ mednafen/ngp/link.c      | 416 +++++++++++++++++++++++++++++++++++++++
+ mednafen/ngp/link.h      |  39 ++++
+ mednafen/ngp/mem.c       |  40 ++++
+ mednafen/ngp/system.c    |   3 -
+ 8 files changed, 531 insertions(+), 14 deletions(-)
+ create mode 100644 mednafen/ngp/link.c
+ create mode 100644 mednafen/ngp/link.h
+
+diff --git a/Makefile.common b/Makefile.common
+index b61e812..916b443 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -23,6 +23,7 @@ SOURCES_C += \
+ 	$(CORE_EMU_DIR)/dma.c \
+ 	$(CORE_EMU_DIR)/gfx.c \
+ 	$(CORE_EMU_DIR)/interrupt.c \
++	$(CORE_EMU_DIR)/link.c \
+ 	$(CORE_EMU_DIR)/mem.c \
+ 	$(CORE_EMU_DIR)/rom.c \
+ 	$(CORE_EMU_DIR)/system.c \
+diff --git a/libretro.c b/libretro.c
+index ef01e22..80b5e58 100644
+--- a/libretro.c
++++ b/libretro.c
+@@ -79,6 +79,7 @@ static char retro_save_directory[1024];
+ #include "mednafen/ngp/bios.h"
+ #include "mednafen/ngp/flash.h"
+ #include "mednafen/ngp/system.h"
++#include "mednafen/ngp/link.h"
+ 
+ extern uint8 CPUExRAM[16384];
+ 
+@@ -109,6 +110,7 @@ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
+    {
+       int32 timetime = (uint8)TLCS900h_interpret();
+       MeowMeow |= updateTimers(espec->surface, timetime);
++      ngp_link_ran(timetime);
+       z80_runtime += timetime;
+ 
+       while(z80_runtime > 0)
+@@ -323,6 +325,8 @@ void StateAction(StateMem *sm, int load, int data_only)
+    int_timer_StateAction(sm, load, data_only);
+    BIOSHLE_StateAction(sm, load, data_only);
+    FLASH_StateAction(sm, load, data_only);
++   ngp_sio_StateAction(sm, load, data_only);
++   ngp_link_StateAction(sm, load, data_only);
+ 
+    if(load)
+    {
+@@ -432,11 +436,14 @@ void retro_init(void)
+       libretro_supports_bitmasks = true;
+ 
+    check_system_specs();
++
++   ngp_link_init(environ_cb);
+ }
+ 
+ void retro_reset(void)
+ {
+    neopop_reset();
++   ngp_link_reset();
+ }
+ 
+ bool retro_load_game_special(unsigned a, const struct retro_game_info *b, size_t c)
+@@ -504,11 +511,14 @@ bool retro_load_game(const struct retro_game_info *info)
+ 
+    update_video = false;
+ 
++   ngp_link_start();
++
+    return true;
+ }
+ 
+ void retro_unload_game(void)
+ {
++   ngp_link_stop();
+    MDFN_FlushGameCheats();
+ 
+    rom_unload(persistent_data);
+@@ -640,6 +650,7 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
+ 
+ void retro_deinit(void)
+ {
++   ngp_link_stop();
+    if (surf)
+    {
+       if (surf->pixels)
+diff --git a/mednafen/ngp/biosHLE.c b/mednafen/ngp/biosHLE.c
+index fc5d39b..c6a2ac1 100644
+--- a/mednafen/ngp/biosHLE.c
++++ b/mednafen/ngp/biosHLE.c
+@@ -13,6 +13,7 @@
+  *---------------------------------------------------------------------------
+  */
+ 
++#include "link.h"
+ #include <string.h>
+ 
+ #include <boolean.h>
+@@ -304,7 +305,7 @@ void iBIOSHLE(void)
+          //Restore $PC after BIOS-HLE instruction
+          pc = pop32();
+ 
+-         TestIntHDMA(11, 0x18);
++         TestIntHDMA(12, 0x19);
+ 
+          //Always COM_BUF_OK because the write call always succeeds.
+          rCodeB(0x30) = 0x0;			//RA3 = COM_BUF_OK
+@@ -323,8 +324,8 @@ void iBIOSHLE(void)
+                pc = pop32();
+ 
+                //Comms. Read interrupt
+-               storeB(0x50, data);
+-               TestIntHDMA(12, 0x19);
++               ngp_sc0buf_received(data);
++               TestIntHDMA(11, 0x18);
+ 
+                return;
+             }
+@@ -356,7 +357,7 @@ void iBIOSHLE(void)
+       case 0xFF2D4E:
+ 
+          // Receive Buffer Count
+-         rCodeW(0x30) = system_comms_read(NULL);
++         rCodeW(0x30) = ngp_link_waiting();
+ 
+          break;
+ 
+@@ -375,7 +376,7 @@ void iBIOSHLE(void)
+             rCodeB(0x35)--;	//RB3 = Count Left
+          }
+ 
+-         TestIntHDMA(11, 0x18);
++         TestIntHDMA(12, 0x19);
+          return;
+       case VECT_COMGETBUFDATA:
+ 	  {
+@@ -394,8 +395,8 @@ void iBIOSHLE(void)
+             rCodeB(0x35)--;	/* RB3 = Count Left */
+ 
+             /* Comms. Read interrupt */
+-            storeB(0x50, data);
+-            TestIntHDMA(12, 0x19);
++            ngp_sc0buf_received(data);
++            TestIntHDMA(11, 0x18);
+             return;
+          }
+ 
+diff --git a/mednafen/ngp/interrupt.c b/mednafen/ngp/interrupt.c
+index b23abfa..7fee60f 100644
+--- a/mednafen/ngp/interrupt.c
++++ b/mednafen/ngp/interrupt.c
+@@ -13,6 +13,7 @@
+  *---------------------------------------------------------------------------
+  */
+ 
++#include "link.h"
+ #include <string.h>
+ 
+ #include "../state.h"
+@@ -279,12 +280,23 @@ bool updateTimers(void *data, int cputicks)
+ 
+       timer_hint -= TIMER_HINT_RATE;	/* Start of next scanline */
+ 
+-      /* Comms. Read interrupt */
+-      if ((COMMStatus & 1) == 0 && system_comms_poll(&_data))
++      /* Comms. Read interrupt, once per byte received: a game's own handler
++       * reads SC0BUF and expects the next interrupt to carry the next byte. The
++       * byte stays queued for the BIOS calls, which is where the real BIOS's
++       * own handler would have put it. */
++      if ((COMMStatus & 1) == 0 && ngp_link_arrived(&_data))
+       {
+-         storeB(0x50, _data);
+-         TestIntHDMA(12, 0x19);
++         ngp_sc0buf_received(_data);
++         TestIntHDMA(11, 0x18);   /* INTRX0: vector 0x6FE4 */
+       }
++
++      /* INTTX0 once a byte a game wrote to SC0BUF has left the wire. NeoPop
++       * had the two serial interrupts the wrong way round (11 is INTRX0, 12
++       * INTTX0), which only a game driving SIO0 from its own handlers notices
++       * -- KOF R-1, R-2 and SNK vs. Capcom do. */
++      if (ngp_link_tx_done())
++         TestIntHDMA(12, 0x19);
++
+    }
+ 
+    /* Tick the Clock Generator */
+diff --git a/mednafen/ngp/link.c b/mednafen/ngp/link.c
+new file mode 100644
+index 0000000..3e9d82b
+--- /dev/null
++++ b/mednafen/ngp/link.c
+@@ -0,0 +1,416 @@
++/* The SNK link cable, carried over the frontend's link bus.
++ *
++ * The Neo Geo Pocket's serial port is a UART: each end clocks its own bytes out
++ * and a byte that arrives lands in SC0BUF and raises INTRX0. There is no master
++ * and no shared clock, so unlike a Game Boy lead nothing here has to settle who
++ * drives the line -- the cable is two byte streams, one each way.
++ *
++ * A byte sent is stamped a horizon ahead of this machine's clock and broadcast.
++ * A byte received waits in the inbox until this machine's own clock reaches its
++ * stamp, then the comms hooks hand it to the guest. Both machines rendezvous
++ * every grain, so neither can run more than a horizon ahead of the other and a
++ * byte always lands at the same emulated moment on the machine receiving it,
++ * whatever the host's threads did -- which is what netplay replays rely on. */
++
++#include <string.h>
++
++#include <libretro.h>
++
++#include "link.h"
++#include "system.h"
++#include "../state.h"
++#include "../state_helpers.h"
++
++extern retro_log_printf_t log_cb;
++
++/* Wire name. A peer with any other id is never joined to this one. */
++#define LINK_PROTOCOL "ngp-sio"
++
++/* The TLCS-900H's 6.144 MHz, the unit TLCS900h_interpret() counts in (515 a
++ * scanline, 199 lines, 59.95 frames). */
++#define LINK_CLOCK_RATE ((uint64_t)6144000)
++
++/* Four scanlines. A byte at the 19200 baud every SNK title uses takes about
++ * 3200 ticks, so a byte is late by less than its own length; the BIOS polls the
++ * receiver once a scanline anyway. Each grain is a rendezvous between two
++ * emulation threads, which is what stops this going much lower. */
++#define LINK_GRAIN ((uint64_t)2060)
++
++/* One byte on the wire at 19200 baud, start and stop bits included. The BIOS
++ * hands a game's whole buffer over in one call, but the UART still shifts it out
++ * a byte at a time, and a receiver's interrupt handler is written for that
++ * spacing. */
++#define LINK_BYTE_TICKS ((uint64_t)3200)
++
++#define LINK_MSG_SIZE 8
++#define LINK_MSG_BYTE 1
++#define LINK_MSG_RTS  2
++
++#define INBOX_MAX 256
++
++static const struct retro_link_interface *link_if;
++static struct retro_link_interface link_storage;
++static retro_link_port_t *link_port;
++static bool anchored;
++static unsigned peers;
++
++static uint64_t now;
++static uint64_t limit;
++static uint64_t line_free;
++/* When the byte a game last wrote to SC0BUF finishes shifting out; 0 = none.
++ * Kept even with no cable in: the UART completes into thin air regardless. */
++static uint64_t tx_done_at;
++static uint64_t own_clock;
++
++static uint8_t inbox[INBOX_MAX];
++static uint64_t inbox_tick[INBOX_MAX];
++static unsigned inbox_count;
++/* How many at the front have raised INTRX0. They stay in the inbox, which is
++ * also the BIOS's receive buffer, until a BIOS read takes them. */
++static unsigned inbox_raised;
++
++/* The cable's handshake pair: each end's RTS output is the other's CTS input,
++ * and several games wait on it between messages rather than on a byte. 0 is
++ * asserted, as COMONRTS writes it; a pin nobody drives reads 1. */
++#define RTS_MAX 64
++static uint8_t local_rts = 1;
++static uint8_t peer_rts = 1;
++static bool rts_unsaid;
++static uint8_t rts_val[RTS_MAX];
++static uint64_t rts_tick[RTS_MAX];
++static unsigned rts_count;
++
++static void say(enum retro_log_level level, const char *msg, unsigned a, int b)
++{
++   if (log_cb)
++      log_cb(level, msg, a, b);
++}
++
++void ngp_link_init(retro_environment_t env)
++{
++   memset(&link_storage, 0, sizeof(link_storage));
++   link_if = NULL;
++   if (env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_storage) ||
++       env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE_FINAL, &link_storage))
++      link_if = &link_storage;
++}
++
++void ngp_link_start(void)
++{
++   if (!link_if || link_port)
++      return;
++   link_port = link_if->attach(0, LINK_PROTOCOL, LINK_CLOCK_RATE);
++   anchored = false;
++   peers = 0;
++   inbox_count = 0;
++   inbox_raised = 0;
++   limit = now;
++   if (!link_port)
++      say(RETRO_LOG_WARN, "Link cable: the frontend refused port %u%d\n", 0, 0);
++}
++
++void ngp_link_stop(void)
++{
++   if (!link_port)
++      return;
++   link_if->detach(link_port);
++   link_port = NULL;
++   inbox_count = 0;
++   inbox_raised = 0;
++   peers = 0;
++}
++
++void ngp_link_reset(void)
++{
++   /* The clock carries on: the bus must never see it go backwards. Only what
++    * was in flight to the old machine goes. */
++   inbox_count = 0;
++   inbox_raised = 0;
++   anchored = false;
++}
++
++static void drop_front(void);
++void ngp_link_set_rts(uint8_t value);
++
++static void pump(void)
++{
++   uint8_t buf[LINK_MSG_SIZE];
++   uint64_t tick;
++   unsigned from;
++   size_t len = sizeof(buf);
++
++   while (link_if->recv(link_port, &tick, &from, buf, &len))
++   {
++      if (len == LINK_MSG_SIZE && buf[0] == LINK_MSG_RTS)
++      {
++         if (rts_count < RTS_MAX)
++         {
++            rts_val[rts_count] = buf[2];
++            rts_tick[rts_count] = tick;
++            rts_count++;
++         }
++      }
++      else if (len == LINK_MSG_SIZE && buf[0] == LINK_MSG_BYTE)
++      {
++         /* A game with its own receive handler never reads through the BIOS,
++          * so what it has already been handed is let go to make room. */
++         if (inbox_count == INBOX_MAX && inbox_raised > 0)
++            drop_front();
++         if (inbox_count < INBOX_MAX)
++         {
++            inbox[inbox_count] = buf[2];
++            inbox_tick[inbox_count] = tick;
++            inbox_count++;
++         }
++         else
++            say(RETRO_LOG_WARN, "Link cable: inbox full, byte dropped%u%d\n", 0, 0);
++      }
++      len = sizeof(buf);
++   }
++}
++
++static void refresh_peers(void)
++{
++   unsigned count = 0;
++   int id = link_if->peers(link_port, &count);
++   unsigned was = peers;
++
++   peers = (id < 0) ? 0 : count;
++   if (peers != was)
++   {
++      /* Bytes on their way to the last cable belong to it, not to this one,
++       * and the far end has to be told where this one's RTS stands. */
++      rts_count = 0;
++      peer_rts = 1;
++      rts_unsaid = true;
++      inbox_count = 0;
++      inbox_raised = 0;
++      anchored = false;
++      say(RETRO_LOG_WARN, "Link cable: %u machine(s) on the wire, this one is %d\n",
++          peers, id);
++   }
++}
++
++static void rendezvous(void)
++{
++   uint32_t wake = RETRO_LINK_WAKE_NONE;
++   uint64_t grant;
++
++   refresh_peers();
++   grant = link_if->advance(link_port, now, now + LINK_GRAIN, now + LINK_GRAIN, &wake);
++   anchored = true;
++   pump();
++   if (rts_unsaid && peers >= 2)
++      ngp_link_set_rts(local_rts);
++
++   if (grant == RETRO_LINK_UNBOUNDED)
++      limit = now + LINK_GRAIN;       /* uncabled: look again a grain from now */
++   else if (grant > now)
++      limit = grant;
++   else
++      limit = now + 1;                /* woken without a grant: ask again at once */
++}
++
++void ngp_link_ran(unsigned ticks)
++{
++   own_clock += ticks;
++   if (!link_port)
++      return;
++   now += ticks;
++   if (now >= limit)
++      rendezvous();
++}
++
++static void drop_front(void)
++{
++   inbox_count--;
++   memmove(&inbox[0], &inbox[1], inbox_count);
++   memmove(&inbox_tick[0], &inbox_tick[1], inbox_count * sizeof(inbox_tick[0]));
++   if (inbox_raised > 0)
++      inbox_raised--;
++}
++
++bool ngp_link_arrived(uint8_t *data)
++{
++   if (!link_port || inbox_raised >= inbox_count || inbox_tick[inbox_raised] > now)
++      return false;
++   *data = inbox[inbox_raised++];
++   return true;
++}
++
++unsigned ngp_link_waiting(void)
++{
++   unsigned n = 0;
++   if (!link_port)
++      return 0;
++   while (n < inbox_count && inbox_tick[n] <= now)
++      n++;
++   return n;
++}
++
++bool system_comms_poll(uint8_t *buffer)
++{
++   if (!link_port || inbox_count == 0 || inbox_tick[0] > now)
++      return false;
++   if (buffer)
++      *buffer = inbox[0];
++   return true;
++}
++
++bool system_comms_read(uint8_t *buffer)
++{
++   if (!system_comms_poll(buffer))
++      return false;
++   if (buffer)
++      drop_front();
++   return true;
++}
++
++static void send_msg(uint8_t type, uint8_t value, uint64_t tick)
++{
++   uint8_t msg[LINK_MSG_SIZE];
++
++   /* The first rendezvous anchors the origin the bus measures ticks from; a
++    * message sent before it lands in the peer's far future. Asking for where
++    * this machine already stands is granted at once. */
++   if (!anchored)
++   {
++      link_if->advance(link_port, now, now + LINK_GRAIN, now, 0);
++      anchored = true;
++   }
++   memset(msg, 0, sizeof(msg));
++   msg[0] = type;
++   msg[2] = value;
++   link_if->send(link_port, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
++}
++
++void ngp_link_set_rts(uint8_t value)
++{
++   value &= 1;
++   if (!link_port)
++   {
++      local_rts = value;
++      return;
++   }
++   if (value == local_rts && !rts_unsaid)
++      return;
++   local_rts = value;
++   if (peers < 2)
++   {
++      rts_unsaid = true;
++      return;
++   }
++   rts_unsaid = false;
++   send_msg(LINK_MSG_RTS, value, now + LINK_GRAIN);
++}
++
++uint8_t ngp_link_cts(void)
++{
++   if (!link_port || peers < 2)
++      return 1;
++   while (rts_count > 0 && rts_tick[0] <= now)
++   {
++      peer_rts = rts_val[0];
++      rts_count--;
++      memmove(&rts_val[0], &rts_val[1], rts_count);
++      memmove(&rts_tick[0], &rts_tick[1], rts_count * sizeof(rts_tick[0]));
++   }
++   return peer_rts;
++}
++
++void ngp_link_tx_direct(uint8_t data)
++{
++   uint64_t start = own_clock;
++   if (tx_done_at > start)
++      start = tx_done_at;
++   tx_done_at = start + LINK_BYTE_TICKS;
++   system_comms_write(data);
++}
++
++bool ngp_link_tx_done(void)
++{
++   if (tx_done_at == 0 || own_clock < tx_done_at)
++      return false;
++   tx_done_at = 0;
++   return true;
++}
++
++void system_comms_write(uint8_t data)
++{
++   if (!link_port || peers < 2)
++      return;
++
++   if (line_free < now + LINK_GRAIN)
++      line_free = now + LINK_GRAIN;
++   send_msg(LINK_MSG_BYTE, data, line_free);
++   line_free += LINK_BYTE_TICKS;
++}
++
++/* The link's half of a savestate. This machine's own clock is its own and is
++ * saved as it stands. Anything stamped on the BUS clock is saved as how far it
++ * lies from `now`, never as a tick: that clock belongs to the session and never
++ * goes backwards, so a state is loaded into a bus that has moved on and what
++ * was in flight lands as far ahead as it was. */
++int ngp_link_StateAction(void *data, int load, int data_only)
++{
++   int64_t inbox_rel[INBOX_MAX];
++   int64_t rts_rel[RTS_MAX];
++   /* Clamped: a line free or a rendezvous already behind `now` means "now",
++    * and a stale negative distance would make two equal machines' states
++    * differ by nothing but how far the bus clock had run. */
++   int64_t limit_rel = limit > now ? (int64_t)(limit - now) : 0;
++   int64_t line_rel = line_free > now ? (int64_t)(line_free - now) : 0;
++   uint8_t anchored_b = anchored;
++   uint8_t unsaid_b = rts_unsaid;
++   unsigned i;
++
++   for (i = 0; i < INBOX_MAX; i++)
++      inbox_rel[i] = i < inbox_count ? (int64_t)(inbox_tick[i] - now) : 0;
++   for (i = 0; i < RTS_MAX; i++)
++      rts_rel[i] = i < rts_count ? (int64_t)(rts_tick[i] - now) : 0;
++
++   {
++      SFORMAT StateRegs[] =
++      {
++         SFVARN(own_clock, "own_clock"),
++         SFVARN(tx_done_at, "tx_done_at"),
++         SFVARN(limit_rel, "limit_rel"),
++         SFVARN(line_rel, "line_rel"),
++         SFVARN(anchored_b, "anchored"),
++         SFARRAYN(inbox, INBOX_MAX, "inbox"),
++         SFARRAY64N((uint64_t *)inbox_rel, INBOX_MAX, "inbox_rel"),
++         SFVARN(inbox_count, "inbox_count"),
++         SFVARN(inbox_raised, "inbox_raised"),
++         SFVARN(local_rts, "local_rts"),
++         SFVARN(peer_rts, "peer_rts"),
++         SFVARN(unsaid_b, "rts_unsaid"),
++         SFARRAYN(rts_val, RTS_MAX, "rts_val"),
++         SFARRAY64N((uint64_t *)rts_rel, RTS_MAX, "rts_rel"),
++         SFVARN(rts_count, "rts_count"),
++         SFEND
++      };
++      if (!MDFNSS_StateAction(data, load, data_only, StateRegs, "LINK", true))
++         return 0;
++   }
++
++   if (load)
++   {
++      if (inbox_count > INBOX_MAX)
++         inbox_count = INBOX_MAX;
++      if (inbox_raised > inbox_count)
++         inbox_raised = inbox_count;
++      if (rts_count > RTS_MAX)
++         rts_count = RTS_MAX;
++      for (i = 0; i < inbox_count; i++)
++         inbox_tick[i] = now + inbox_rel[i];
++      for (i = 0; i < rts_count; i++)
++         rts_tick[i] = now + rts_rel[i];
++      limit = now + (limit_rel > 0 ? (uint64_t)limit_rel : 0);
++      line_free = now + (line_rel > 0 ? (uint64_t)line_rel : 0);
++      anchored = anchored_b != 0;
++      rts_unsaid = unsaid_b != 0;
++      local_rts &= 1;
++      peer_rts &= 1;
++   }
++   return 1;
++}
+diff --git a/mednafen/ngp/link.h b/mednafen/ngp/link.h
+new file mode 100644
+index 0000000..909c63d
+--- /dev/null
++++ b/mednafen/ngp/link.h
+@@ -0,0 +1,39 @@
++#ifndef __NGP_LINK__
++#define __NGP_LINK__
++
++#include <stdint.h>
++#include <boolean.h>
++#include <libretro.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++void ngp_link_init(retro_environment_t env);
++void ngp_link_start(void);
++void ngp_link_stop(void);
++void ngp_link_reset(void);
++/* Called after every CPU instruction with the ticks it took. */
++void ngp_link_ran(unsigned ticks);
++/* The next byte due that has not raised its receive interrupt yet. */
++bool ngp_link_arrived(uint8_t *data);
++/* How many bytes are due and unread: the BIOS receive buffer's count. */
++unsigned ngp_link_waiting(void);
++/* The comm register at 0xB2: bit 0 written is this end's RTS, read is CTS. */
++void ngp_link_set_rts(uint8_t value);
++uint8_t ngp_link_cts(void);
++/* A game wrote SC0BUF itself: send it, and raise INTTX0 when it has gone. */
++void ngp_link_tx_direct(uint8_t data);
++bool ngp_link_tx_done(void);
++/* In mem.c: set SC0BUF from the receive side. */
++void ngp_sc0buf_received(uint8_t data);
++/* The link's half of a savestate. */
++int ngp_link_StateAction(void *data, int load, int data_only);
++/* In mem.c: SC0BUF and COMMStatus. */
++int ngp_sio_StateAction(void *data, int load, int data_only);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/mednafen/ngp/mem.c b/mednafen/ngp/mem.c
+index 85a902a..38f1e24 100644
+--- a/mednafen/ngp/mem.c
++++ b/mednafen/ngp/mem.c
+@@ -12,6 +12,9 @@
+ //	additional informations.
+ //---------------------------------------------------------------------------
+ 
++#include "link.h"
++#include "../state.h"
++#include "../state_helpers.h"
+ #include "neopop.h"
+ #include "TLCS-900h/TLCS900h_registers.h"
+ #include "Z80_interface.h"
+@@ -41,8 +44,33 @@ bool memory_flash_command = false;
+ 
+ 
+ static uint8_t SC0BUF; /* Serial channel 0 buffer. */
++
++/* reset_memory() stores the initial I/O values through storeB, which is not
++ * the game sending a byte. */
++static bool io_resetting;
++
++/* A byte off the wire lands in SC0BUF without going through storeB, where a
++ * write means the game is sending one. */
++void ngp_sc0buf_received(uint8_t data)
++{
++   SC0BUF = data;
++}
+ uint8_t COMMStatus;
+ 
++/* The serial port's registers that live outside I/O RAM. NeoPop never saved
++ * them; with a cable a game writes and reads SC0BUF every byte, so a load that
++ * kept the last run's value replays a different conversation. */
++int ngp_sio_StateAction(void *data, int load, int data_only)
++{
++   SFORMAT StateRegs[] =
++   {
++      SFVARN(SC0BUF, "SC0BUF"),
++      SFVARN(COMMStatus, "COMMStatus"),
++      SFEND
++   };
++   return MDFNSS_StateAction(data, load, data_only, StateRegs, "SIO", true);
++}
++
+ /* In very very very rare conditions(like on embedded platforms with 
+  * no virtual memory and very limited RAM and malloc happens to 
+  * return a pointer aligned to a 64KiB boundary), a FastReadMap entry 
+@@ -188,6 +216,9 @@ static void *translate_address_write(uint32 address)
+ 
+ uint8_t loadB(uint32 address)
+ {
++   if ((address & 0xFFFFFF) == 0xB2)
++      return ngp_link_cts();
++
+    uint8_t *ptr;
+    address &= 0xFFFFFF;
+ 
+@@ -316,6 +347,7 @@ void storeB(uint32 address, uint8_t data)
+    uint8_t* ptr;
+    address &= 0xFFFFFF;
+ 
++
+    if(address >= 0x8000 && address <= 0xbfff)
+    {
+       ngpgfx_write8(NGPGfx, address, data);
+@@ -342,11 +374,14 @@ void storeB(uint32 address, uint8_t data)
+    {
+       case 0x50:
+          SC0BUF = data;
++         if (!io_resetting)
++            ngp_link_tx_direct(data);
+          return;
+       case 0x6f: /* Watchdog timer */
+          return;
+       case 0xb2: /* Comm */
+          COMMStatus = data & 1;
++         ngp_link_set_rts(data & 1);
+          return;
+       case 0xb9:
+          if(data == 0x55)
+@@ -436,11 +471,14 @@ void storeW(uint32 address, uint16_t data)
+    {
+       case 0x50:
+          SC0BUF = data & 0xFF;
++         if (!io_resetting)
++            ngp_link_tx_direct(data & 0xFF);
+          return;
+       case 0x6e: /* Watchdog timer(technically 0x6f) */
+          return;
+       case 0xB2: /* Comm */
+          COMMStatus = data & 1;
++         ngp_link_set_rts(data & 1);
+          return;
+       case 0xb8:
+          if((data & 0xFF00) == 0x5500)
+@@ -534,8 +572,10 @@ void reset_memory(void)
+ 
+    /* 000000 -> 000100	CPU Internal RAM (Timers/DMA/Z80) */
+ 
++   io_resetting = true;
+    for (i = 0; i < sizeof(systemMemory); i++)
+       storeB(i, systemMemory[i]);
++   io_resetting = false;
+ 
+    /* 006C00 -> 006FFF	BIOS Workspace */
+ 
+diff --git a/mednafen/ngp/system.c b/mednafen/ngp/system.c
+index 6ebfb2f..7d57180 100644
+--- a/mednafen/ngp/system.c
++++ b/mednafen/ngp/system.c
+@@ -10,9 +10,6 @@
+ 
+ #include <streams/file_stream.h>
+ 
+-bool system_comms_read(uint8_t* buffer) { return 0; }
+-bool system_comms_poll(uint8_t* buffer) { return 0; }
+-void system_comms_write(uint8_t data) { }
+ 
+ bool system_io_flash_read(uint8_t *s, uint32_t len)
+ {
+-- 
+2.53.0
+

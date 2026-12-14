@@ -1,0 +1,67 @@
+diff --git a/mednafen/ngp/link.c b/mednafen/ngp/link.c
+index 3e9d82b..e20385e 100644
+--- a/mednafen/ngp/link.c
++++ b/mednafen/ngp/link.c
+@@ -15,6 +15,7 @@
+ #include <string.h>
+ 
+ #include <libretro.h>
++#include <libretro_link.h>
+ 
+ #include "link.h"
+ #include "system.h"
+@@ -50,6 +51,12 @@ extern retro_log_printf_t log_cb;
+ 
+ static const struct retro_link_interface *link_if;
+ static struct retro_link_interface link_storage;
++
++/* The cable, as the frontend's port list shows it: two consoles. */
++static const struct retro_link_port_info link_port_info = {
++   0, LINK_PROTOCOL, "Link cable", LINK_CLOCK_RATE, 2, 0, 0
++};
++static const struct retro_link_port_info *const link_port_list[] = {&link_port_info, NULL};
+ static retro_link_port_t *link_port;
+ static bool anchored;
+ static unsigned peers;
+@@ -90,8 +97,9 @@ void ngp_link_init(retro_environment_t env)
+ {
+    memset(&link_storage, 0, sizeof(link_storage));
+    link_if = NULL;
+-   if (env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_storage) ||
+-       env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE_FINAL, &link_storage))
++   link_storage.interface_version = RETRO_LINK_INTERFACE_VERSION;
++   link_storage.ports = link_port_list;
++   if (env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_storage))
+       link_if = &link_storage;
+ }
+ 
+@@ -139,7 +147,7 @@ static void pump(void)
+    unsigned from;
+    size_t len = sizeof(buf);
+ 
+-   while (link_if->recv(link_port, &tick, &from, buf, &len))
++   while (link_if->recv_msg(link_port, &tick, &from, buf, &len))
+    {
+       if (len == LINK_MSG_SIZE && buf[0] == LINK_MSG_RTS)
+       {
+@@ -281,7 +289,7 @@ static void send_msg(uint8_t type, uint8_t value, uint64_t tick)
+    memset(msg, 0, sizeof(msg));
+    msg[0] = type;
+    msg[2] = value;
+-   link_if->send(link_port, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
++   link_if->send_msg(link_port, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+ }
+ 
+ void ngp_link_set_rts(uint8_t value)
+diff --git a/mednafen/ngp/link.h b/mednafen/ngp/link.h
+index 909c63d..5c259e2 100644
+--- a/mednafen/ngp/link.h
++++ b/mednafen/ngp/link.h
+@@ -4,6 +4,7 @@
+ #include <stdint.h>
+ #include <boolean.h>
+ #include <libretro.h>
++#include <libretro_link.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {

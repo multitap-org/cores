@@ -1,0 +1,13 @@
+diff --git a/libretro.c b/libretro.c
+index 80b5e58..2ccbe8c 100644
+--- a/libretro.c
++++ b/libretro.c
+@@ -623,7 +623,7 @@ void retro_run(void)
+ void retro_get_system_info(struct retro_system_info *info)
+ {
+    memset(info, 0, sizeof(*info));
+-   info->library_name     = MEDNAFEN_CORE_NAME;
++   info->library_name     = "Beetle NeoPop Link";
+ #ifndef GIT_VERSION
+ #define GIT_VERSION ""
+ #endif
