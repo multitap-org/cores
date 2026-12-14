@@ -105,8 +105,8 @@ index df32f07..e1c19dd 100644
  
  #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
  #include "../render/opengl.hpp"
-+#include "../video_views.hpp"
  #endif
++#include "../video_views.hpp"
  
  using std::span;
 @@ -216,6 +217,7 @@ void MelonDsDs::CoreState::Run() noexcept {
