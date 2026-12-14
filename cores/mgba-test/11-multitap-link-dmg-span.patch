@@ -1,0 +1,49 @@
+# A linked frame's span in mTiming ticks, for the link bus and the direct
+# link: frameCycles counts CPU cycles, 4 MHz on a DMG while the Game Boy
+# timing runs at 8 MHz (a monochrome game ran at half speed linked). Review C20.
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index bc1fbdc..74bbc36 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -689,6 +689,14 @@ static void _linkFrameEnded(void* context) {
+ 	memcpy(linkVideo, outputBuffer, VIDEO_BUFF_SIZE);
+ }
+ 
++/* A linked retro_run's span, in mTiming ticks (the port's clock): the
++ * frame's CPU cycles at the timing's rate. A Game Boy's timing runs at
++ * 8 MHz on every model, its CPU at 4 MHz on a DMG: frameCycles alone made a
++ * monochrome game's frame half as long as it runs (half speed, linked). */
++static uint64_t _linkSpan(void) {
++	return (uint64_t) core->frameCycles(core) * (uint64_t) core->timingFrequency(core) / (uint64_t) core->frequency(core);
++}
++
+ /* At load, once the console is reset: a frontend that hosts a link bus gets
+  * the console's serial port on it. */
+ static void _linkAttach(void) {
+@@ -703,7 +711,7 @@ static void _linkAttach(void) {
+ 		GBALinkSIOCreate(&linkGba, &linkPort);
+ 		GBALinkSIOProtocol(&linkGba, &protocol);
+ 		if (!LinkPortAttach(&linkPort, &linkInterface, linkPortGba.port, linkPortGba.protocol_id,
+-		                    linkPortGba.clock_rate, core->frameCycles(core), core->timing, &protocol)) {
++		                    linkPortGba.clock_rate, _linkSpan(), core->timing, &protocol)) {
+ 			return;
+ 		}
+ 		GBASIOSetDriver(&gba->sio, &linkGba.d);
+@@ -717,7 +725,7 @@ static void _linkAttach(void) {
+ 		if (gb->model & GB_MODEL_SGB) {
+ 			return;
+ 		}
+-		if (GBDirectSIOAttach(&directGb, environCallback, core->timing, core->frameCycles(core),
++		if (GBDirectSIOAttach(&directGb, environCallback, core->timing, _linkSpan(),
+ 		                      (gb->model & GB_MODEL_CGB) != 0)) {
+ 			GBSIOSetDriver(&gb->sio, &directGb.d);
+ 			directAttached = true;
+@@ -735,7 +743,7 @@ static void _linkAttach(void) {
+ 		GBLinkSIOCreate(&linkGb, &linkPort, (gb->model & GB_MODEL_CGB) != 0);
+ 		GBLinkSIOProtocol(&linkGb, &protocol);
+ 		if (!LinkPortAttach(&linkPort, &linkInterface, linkPortGb.port, linkPortGb.protocol_id,
+-		                    linkPortGb.clock_rate, core->frameCycles(core), core->timing, &protocol)) {
++		                    linkPortGb.clock_rate, _linkSpan(), core->timing, &protocol)) {
+ 			return;
+ 		}
+ 		GBSIOSetDriver(&gb->sio, &linkGb.d);

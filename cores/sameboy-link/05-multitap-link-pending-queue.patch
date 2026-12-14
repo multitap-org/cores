@@ -1,0 +1,29 @@
+# The pending queue as large as gambatte-link's: 16 filled up on a Game Boy
+# Color's fast serial port. Review C4.
+diff --git a/libretro/link_sio.c b/libretro/link_sio.c
+index 425289b..9f43654 100644
+--- a/libretro/link_sio.c
++++ b/libretro/link_sio.c
+@@ -69,7 +69,10 @@
+ #define LINK_FLAG_TOOK   8
+ #define LINK_FLAG_OFF    16
+ #define LINK_NUMBER_MASK 0xFFFFFFu
+-#define LINK_PENDING_MAX 16
++/* Messages landed and not yet applied. A Game Boy Color's fast serial port
++   (8 KB/s each way, both peers armed and taking turns) queues many within one
++   horizon: as many as gambatte-link's queue holds. */
++#define LINK_PENDING_MAX 128
+ 
+ #define GB_IO_SB_INDEX 0x01
+ #define GB_IO_SC_INDEX 0x02
+@@ -237,8 +240,8 @@ static void received(uint64_t tick, const uint8_t *data, size_t len)
+         return;
+     }
+     if (link.pending_count >= LINK_PENDING_MAX) {
+-        /* A peer can't change that often within one horizon. Dropped rather
+-           than applied early, which would depend on when it arrived. */
++        /* Dropped rather than applied early, which would depend on when it
++           arrived. */
+         link.log(RETRO_LOG_WARN, "Link cable: message queue full, one dropped\n");
+         return;
+     }
