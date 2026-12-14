@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Sun, 13 Dec 2026 19:36:20 -0500
+Subject: [PATCH] libretro: send the video views map while the frontend
+ presents views
+
+Multitap piccolo lays out the DS screens itself (feature-viewports): with
+libretro's experimental RETRO_ENVIRONMENT_SET_VIDEO_VIEWS it shows each
+screen of the packed frame as its own view, wherever the player puts it.
+
+Each retro_run asks RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS (no answer
+means no flags). While RETRO_VIDEO_VIEWS_STATUS_PRESENTS is set:
+ - the frame is Top/Bottom, with no screen gap, the secondary screen at
+   100% and no rotation, whatever the screen layout options say;
+ - the map goes out every retro_run before the frame: the top screen as
+   screen 0 at (0, 0) and the bottom screen as screen 1 at (0, 192 * s),
+   each 256 * s x 192 * s with a 4:3 aspect, s being the resolution
+   scale (1 in software, the internal resolution in OpenGL / compute);
+ - the "next screen layout" hotkey does nothing;
+ - every screen layout option is hidden (the layouts, their number, the
+   gap, the hybrid options and the secondary screen scale).
+When PRESENTS goes away, an empty map clears the views once and the
+player's layouts and options come back. Touch keeps working as before:
+the frontend reports the pointer in packed-frame terms.
+
+The bundled libretro.h doesn't have the call yet, so video_views.hpp
+declares it with the same layout as libretro-common's.
+---
+Multitap's addition for the melondsds core (multitap-org/cores), on top of
+melonDS DS v1.4.0.
+
+ src/libretro/config/visibility.cpp | 14 +++---
+ src/libretro/config/visibility.hpp |  4 ++
+ src/libretro/core/core.cpp         | 47 ++++++++++++++++++++
+ src/libretro/core/core.hpp         |  4 ++
+ src/libretro/screenlayout.cpp      |  5 ++-
+ src/libretro/screenlayout.hpp      | 18 +++++++-
+ src/libretro/video_views.hpp       | 71 ++++++++++++++++++++++++++++++
+ 7 files changed, 155 insertions(+), 8 deletions(-)
+ create mode 100644 src/libretro/video_views.hpp
+
+diff --git a/src/libretro/config/visibility.cpp b/src/libretro/config/visibility.cpp
+index 9d5c922..2f38de5 100644
+--- a/src/libretro/config/visibility.cpp
++++ b/src/libretro/config/visibility.cpp
+@@ -137,12 +137,16 @@ bool MelonDsDs::CoreOptionVisibility::Update() noexcept {
+         updated = true;
+     }
+ 
++    // Multitap: while the frontend lays the screens out itself, hide every screen layout option
++    bool oldLayoutOptionsHidden = LayoutOptionsHidden;
++    LayoutOptionsHidden = ViewsPresented;
+     unsigned oldNumberOfShownScreenLayouts = NumberOfShownScreenLayouts;
+     optional<unsigned> numberOfScreenLayouts = ParseIntegerInRange(get_variable(screen::NUMBER_OF_SCREEN_LAYOUTS), 1u, screen::MAX_SCREEN_LAYOUTS);
+     NumberOfShownScreenLayouts = numberOfScreenLayouts ? *numberOfScreenLayouts : screen::MAX_SCREEN_LAYOUTS;
+-    if (!VisibilityInitialized || NumberOfShownScreenLayouts != oldNumberOfShownScreenLayouts) {
++    if (!VisibilityInitialized || NumberOfShownScreenLayouts != oldNumberOfShownScreenLayouts || LayoutOptionsHidden != oldLayoutOptionsHidden) {
++        set_option_visible(screen::NUMBER_OF_SCREEN_LAYOUTS, !LayoutOptionsHidden);
+         for (unsigned i = 0; i < screen::MAX_SCREEN_LAYOUTS; ++i) {
+-            set_option_visible(screen::SCREEN_LAYOUTS[i], i < NumberOfShownScreenLayouts);
++            set_option_visible(screen::SCREEN_LAYOUTS[i], !LayoutOptionsHidden && i < NumberOfShownScreenLayouts);
+         }
+         updated = true;
+     }
+@@ -160,9 +164,9 @@ bool MelonDsDs::CoreOptionVisibility::Update() noexcept {
+         anyVerticalLayouts |= !parsedLayout || LayoutSupportsScreenGap(*parsedLayout);
+         anySecondaryScaleLayouts |= !parsedLayout || LayoutSupportsSecondaryScreenScale(*parsedLayout);
+     }
+-    ShowHybridOptions = anyHybridLayouts;
+-    ShowVerticalLayoutOptions = anyVerticalLayouts;
+-    ShowSecondaryScaleOptions = anySecondaryScaleLayouts;
++    ShowHybridOptions = anyHybridLayouts && !LayoutOptionsHidden;
++    ShowVerticalLayoutOptions = anyVerticalLayouts && !LayoutOptionsHidden;
++    ShowSecondaryScaleOptions = anySecondaryScaleLayouts && !LayoutOptionsHidden;
+ 
+     if (!VisibilityInitialized || ShowHybridOptions != oldShowHybridOptions) {
+         set_option_visible(screen::HYBRID_SMALL_SCREEN, ShowHybridOptions);
+diff --git a/src/libretro/config/visibility.hpp b/src/libretro/config/visibility.hpp
+index a098c8b..62c7387 100644
+--- a/src/libretro/config/visibility.hpp
++++ b/src/libretro/config/visibility.hpp
+@@ -22,6 +22,9 @@
+ namespace MelonDsDs {
+     struct CoreOptionVisibility {
+         bool Update() noexcept;
++        /// Multitap: set while the frontend lays the screens out itself
++        /// (RETRO_VIDEO_VIEWS_STATUS_PRESENTS); the screen layout options do nothing then.
++        bool ViewsPresented = false;
+         bool ShowMicButtonMode = true;
+         bool ShowHomebrewSdOptions = true;
+         bool ShowDsOptions = true;
+@@ -55,6 +58,7 @@ namespace MelonDsDs {
+ #endif
+     private:
+         bool VisibilityInitialized = false;
++        bool LayoutOptionsHidden = false;
+     };
+ }
+ #endif // MELONDSDS_CONFIG_VISIBILITY_HPP
+diff --git a/src/libretro/core/core.cpp b/src/libretro/core/core.cpp
+index df32f07..e1c19dd 100644
+--- a/src/libretro/core/core.cpp
++++ b/src/libretro/core/core.cpp
+@@ -41,6 +41,7 @@
+ 
+ #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+ #include "../render/opengl.hpp"
++#include "../video_views.hpp"
+ #endif
+ 
+ using std::span;
+@@ -216,6 +217,7 @@ void MelonDsDs::CoreState::Run() noexcept {
+ 
+     if (_renderState.Ready()) [[likely]] {
+         // If the global state needed for rendering is ready...
++        UpdateVideoViews();
+         _inputState.Update(Config, _screenLayout);
+         _inputState.Apply(nds, _screenLayout, _micState, Config);
+         // melonDS pulls microphone samples as it needs them
+@@ -284,6 +286,51 @@ void MelonDsDs::CoreState::Run() noexcept {
+     }
+ }
+ 
++// Multitap: piccolo lays the DS screens out itself (each screen its own view),
++// so while it presents views we stack the screens with nothing in between
++// and tell it where each one is; any other frontend gets the player's layouts as before.
++void MelonDsDs::CoreState::UpdateVideoViews() noexcept {
++    unsigned status = 0;
++    if (!retro::environment(RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS, &status)) {
++        status = 0;
++    }
++    bool presented = (status & RETRO_VIDEO_VIEWS_STATUS_PRESENTS) != 0;
++
++    if (presented != _screenLayout.ViewsPresented()) {
++        _screenLayout.SetViewsPresented(presented);
++        _screenLayout.Apply(Config, _renderState);
++        _screenLayout.SetDirty(); // So the geometry goes out below
++
++        _optionVisibility.ViewsPresented = presented;
++        UpdateOptionVisibility();
++
++        if (!presented) {
++            // Clear the map we sent
++            retro_video_views views {};
++            retro::environment(RETRO_ENVIRONMENT_SET_VIDEO_VIEWS, &views);
++        }
++    }
++
++    if (!presented) {
++        return;
++    }
++
++    // Top/Bottom, no gap, both screens at full size: the frame is two whole screens
++    unsigned scale = _screenLayout.Scale();
++    unsigned width = NDS_SCREEN_WIDTH * scale;
++    unsigned height = NDS_SCREEN_HEIGHT * scale;
++    retro_assert(_screenLayout.BufferSize() == glm::uvec2(width, height * 2));
++    const retro_video_view view[2] {
++        {0, 0, width, height, 0, RETRO_VIDEO_VIEW_EYE_NONE, 4.0f / 3.0f},
++        {0, height, width, height, 1, RETRO_VIDEO_VIEW_EYE_NONE, 4.0f / 3.0f},
++    };
++    retro_video_views views {};
++    views.views = view;
++    views.num_views = 2;
++    // Sent every frame, as libretro.h asks: it covers state loads and run-ahead
++    retro::environment(RETRO_ENVIRONMENT_SET_VIDEO_VIEWS, &views);
++}
++
+ void MelonDsDs::CoreState::Reset() {
+     ZoneScopedN(TracyFunction);
+ 
+diff --git a/src/libretro/core/core.hpp b/src/libretro/core/core.hpp
+index bb52319..3dbe0f3 100644
+--- a/src/libretro/core/core.hpp
++++ b/src/libretro/core/core.hpp
+@@ -113,6 +113,10 @@ namespace MelonDsDs {
+         static constexpr auto REGEX_OPTIONS = std::regex_constants::ECMAScript | std::regex_constants::optimize;
+         [[gnu::cold]] void ApplyConfig(const CoreConfig& config) noexcept;
+ 
++        /// Multitap: asks whether the frontend lays the DS screens out itself
++        /// (RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS) and sends it the views map.
++        void UpdateVideoViews() noexcept;
++
+         /// Tells the frontend about a change to our video output that \c SET_GEOMETRY can't express:
+         /// a new maximum size (i.e. a new internal resolution),
+         /// or a new OpenGL context (or no longer needing one).
+diff --git a/src/libretro/screenlayout.cpp b/src/libretro/screenlayout.cpp
+index fb727c9..5484f3e 100644
+--- a/src/libretro/screenlayout.cpp
++++ b/src/libretro/screenlayout.cpp
+@@ -257,8 +257,9 @@ void MelonDsDs::ScreenLayoutData::Apply(const CoreConfig& config, const RenderSt
+ #endif
+     SetLayouts(config.ScreenLayouts());
+     HybridSmallScreenLayout(config.SmallScreenLayout());
+-    ScreenGap(config.ScreenGap());
+-    secondaryScreenScale = config.SecondaryScreenScale();
++    // Multitap: no gap and no shrunken screen while the frontend lays the screens out itself
++    ScreenGap(_viewsPresented ? 0 : config.ScreenGap());
++    secondaryScreenScale = _viewsPresented ? 100 : config.SecondaryScreenScale();
+     secondaryScreenScaleFactor = static_cast<float>(secondaryScreenScale) / 100.0f;
+     HybridRatio(config.HybridRatio());
+     Update();
+diff --git a/src/libretro/screenlayout.hpp b/src/libretro/screenlayout.hpp
+index 6edc64e..931d23f 100644
+--- a/src/libretro/screenlayout.hpp
++++ b/src/libretro/screenlayout.hpp
+@@ -162,7 +162,11 @@ namespace MelonDsDs {
+ 
+         unsigned LayoutIndex() const noexcept { return _layoutIndex; }
+         unsigned NumberOfLayouts() const noexcept { return _numberOfLayouts; }
+-        ScreenLayout Layout() const noexcept { return _layouts[_layoutIndex]; }
++        ScreenLayout Layout() const noexcept {
++            // Multitap: a frontend that presents views lays the screens out itself,
++            // so it gets them stacked, whatever layouts the player chose (see SetViewsPresented).
++            return _viewsPresented ? ScreenLayout::TopBottom : _layouts[_layoutIndex];
++        }
+         void SetLayouts(const std::array<ScreenLayout, config::screen::MAX_SCREEN_LAYOUTS>& layouts, unsigned numberOfLayouts) noexcept {
+             ScreenLayout oldLayout = Layout();
+ 
+@@ -188,6 +192,8 @@ namespace MelonDsDs {
+         }
+ 
+         void NextLayout() noexcept {
++            if (_viewsPresented) return; // The frontend owns the layout
++
+             ScreenLayout oldLayout = Layout();
+             _layoutIndex = (_layoutIndex + 1) % _numberOfLayouts;
+ 
+@@ -211,6 +217,15 @@ namespace MelonDsDs {
+             }
+         }
+ 
++        /// Multitap: whether the frontend presents the views of RETRO_ENVIRONMENT_SET_VIDEO_VIEWS.
++        /// While it does, the layout is Top/Bottom with no gap and both screens at full size,
++        /// so each view is one whole screen; \c Apply has to run again after a change.
++        bool ViewsPresented() const noexcept { return _viewsPresented; }
++        void SetViewsPresented(bool presented) noexcept {
++            if (presented != _viewsPresented) _dirty = true;
++            _viewsPresented = presented;
++        }
++
+         unsigned ScreenGap() const noexcept { return screenGap; }
+         void ScreenGap(unsigned _screen_gap) noexcept {
+             if (_screen_gap != screenGap) _dirty = true;
+@@ -274,6 +289,7 @@ namespace MelonDsDs {
+         glm::mat3 GetHybridScreenMatrix(unsigned scale) const noexcept;
+ 
+         bool _dirty;
++        bool _viewsPresented = false;
+         unsigned resolutionScale;
+         retro::ScreenOrientation orientation;
+         std::array<glm::vec2, 12> transformedScreenPoints;
+diff --git a/src/libretro/video_views.hpp b/src/libretro/video_views.hpp
+new file mode 100644
+index 0000000..cb461b4
+--- /dev/null
++++ b/src/libretro/video_views.hpp
+@@ -0,0 +1,71 @@
++/*
++    Copyright 2026 Multitap
++
++    melonDS DS is free software: you can redistribute it and/or modify it under
++    the terms of the GNU General Public License as published by the Free
++    Software Foundation, either version 3 of the License, or (at your option)
++    any later version.
++
++    melonDS DS is distributed in the hope that it will be useful, but WITHOUT ANY
++    WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++    FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License along
++    with melonDS DS. If not, see http://www.gnu.org/licenses/.
++*/
++
++#ifndef MELONDS_DS_VIDEO_VIEWS_HPP
++#define MELONDS_DS_VIDEO_VIEWS_HPP
++
++#include <climits>
++
++#include <libretro.h>
++
++// libretro's experimental video views map (see libretro.h in libretro-common):
++// the core keeps sending its packed frame and says where each screen is in it,
++// so a frontend that presents views (Multitap's piccolo) can lay the screens out itself.
++// The bundled libretro.h doesn't have it yet; this is the same layout.
++#ifndef RETRO_ENVIRONMENT_SET_VIDEO_VIEWS
++enum retro_vr_reference_space {
++   RETRO_VR_REFERENCE_SPACE_LOCAL = 0,
++   RETRO_VR_REFERENCE_SPACE_STAGE = 1,
++   RETRO_VR_REFERENCE_SPACE_DUMMY = INT_MAX
++};
++
++#define RETRO_ENVIRONMENT_SET_VIDEO_VIEWS (95 | RETRO_ENVIRONMENT_EXPERIMENTAL)
++#define RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS (96 | RETRO_ENVIRONMENT_EXPERIMENTAL)
++
++#define RETRO_VIDEO_VIEWS_STATUS_PRESENTS (1 << 0)
++#define RETRO_VIDEO_VIEWS_STATUS_STEREO   (1 << 1)
++#define RETRO_VIDEO_VIEWS_STATUS_HMD      (1 << 2)
++
++#define RETRO_VIDEO_VIEW_EYE_NONE  0
++#define RETRO_VIDEO_VIEW_EYE_LEFT  1
++#define RETRO_VIDEO_VIEW_EYE_RIGHT 2
++
++#define RETRO_VIDEO_VIEWS_MAX      8
++#define RETRO_VIDEO_VIEWS_FLAG_TRACKED (1 << 0)
++
++struct retro_video_view
++{
++   unsigned x;
++   unsigned y;
++   unsigned width;
++   unsigned height;
++   unsigned screen;
++   unsigned eye;
++   float aspect_ratio;
++};
++
++struct retro_video_views
++{
++   const struct retro_video_view *views;
++   unsigned num_views;
++   unsigned flags;
++   enum retro_vr_reference_space reference_space;
++   unsigned recommended_view_width;
++   unsigned recommended_view_height;
++};
++#endif
++
++#endif // MELONDS_DS_VIDEO_VIEWS_HPP
+-- 
+2.53.0
+
