@@ -1,0 +1,52 @@
+From 19c495c714c6d3951939bb9ca3db17822d2b157a Mon Sep 17 00:00:00 2001
+From: andres-asm <andres-asm@retromods.org>
+Date: Tue, 8 Dec 2026 21:51:27 -0500
+Subject: [PATCH] libretro: a link cable inbox for the longest horizon
+
+A peer may run as far ahead as this machine's horizon, the idle one (2048
+ticks) included, and a peer clocking fast transfers sends a clock and a
+few states every 128 ticks: at the start of a fast session more than the
+16 pending slots arrived, a message was dropped and the transfers lost
+step. 128 slots hold that worst case. The link record grows with them.
+---
+ libgambatte/libretro/link_serial.cpp | 6 +++---
+ libgambatte/libretro/link_serial.h   | 6 +++++-
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/libgambatte/libretro/link_serial.cpp b/libgambatte/libretro/link_serial.cpp
+index a450aa2..8a49b76 100644
+--- a/libgambatte/libretro/link_serial.cpp
++++ b/libgambatte/libretro/link_serial.cpp
+@@ -241,9 +241,9 @@ void LinkSerial::queue(const Pending &msg)
+ {
+ 	if (pendingCount_ >= PENDING_MAX)
+ 	{
+-		/* Nothing sane fills this: a peer publishes on change, and it cannot change
+-		 * more than a handful of times inside one horizon, because it can never be
+-		 * more than one ahead of this machine.
++		/* Nothing sane fills this: a peer publishes on change and can run at most
++		 * this machine's horizon ahead, and PENDING_MAX holds what it can send in
++		 * the longest one at the fastest clock.
+ 		 *
+ 		 * So this drops the message and says so, rather than making room by acting
+ 		 * on an older one early. Acting early would change what the guest reads at a
+diff --git a/libgambatte/libretro/link_serial.h b/libgambatte/libretro/link_serial.h
+index e58564b..80cc2d7 100644
+--- a/libgambatte/libretro/link_serial.h
++++ b/libgambatte/libretro/link_serial.h
+@@ -128,7 +128,11 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 			uint32_t number;
+ 		};
+ 
+-		enum { PENDING_MAX = 16 };
++		/* A peer may run as far ahead of this machine as this machine's
++		 * horizon, the idle one (2048) included, and a peer clocking fast
++		 * transfers sends a clock and a few states every 128 ticks: up to
++		 * about 64 messages wait here. The count is saved as a u8. */
++		enum { PENDING_MAX = 128 };
+ 
+ 		void publish(unsigned char sb, unsigned char sc);
+ 		void queue(const Pending &msg);
+-- 
+2.53.0
+

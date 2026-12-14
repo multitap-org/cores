@@ -1,0 +1,71 @@
+From f3dc19b6b306a4e0c8799afc4e96fd29fb6a5d14 Mon Sep 17 00:00:00 2001
+From: andres-asm <andres-asm@retromods.org>
+Date: Tue, 8 Dec 2026 21:29:05 -0500
+Subject: [PATCH] libretro: no Game Link options; the link cable is always
+ attached
+
+The frontend decides what the cable reaches (with no link interface it
+stays empty, as Not Connected). The network modes are not offered.
+---
+ libgambatte/libretro/libretro.cpp            | 6 +++++-
+ libgambatte/libretro/libretro_core_options.h | 8 +++++++-
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 624af53..60c3714 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -2790,7 +2790,10 @@ static void check_variables(bool startup)
+    check_frame_blend_variable();
+ 
+ #ifdef HAVE_NETWORK
+-   gb_serialMode = SERIAL_NONE;
++   /* Multitap: no Game Link Mode option (libretro_core_options.h), so the
++    * cable is always attached, whatever a frontend kept of the option. */
++   gb_serialMode = SERIAL_LINK_CABLE;
++#if 0
+    var.key       = "gambatte_gb_link_mode";
+    var.value     = NULL;
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+@@ -2802,6 +2805,7 @@ static void check_variables(bool startup)
+       else if (!strcmp(var.value, "Link Cable"))
+          gb_serialMode = SERIAL_LINK_CABLE;
+    }
++#endif
+ 
+    /* On a frontend that cannot host a cable, Link Cable behaves as Not
+     * Connected, as the option says, rather than keeping the game from
+diff --git a/libgambatte/libretro/libretro_core_options.h b/libgambatte/libretro/libretro_core_options.h
+index 9d1ed55..6b7ef25 100644
+--- a/libgambatte/libretro/libretro_core_options.h
++++ b/libgambatte/libretro/libretro_core_options.h
+@@ -50,11 +50,13 @@ extern "C" {
+  *   frontend language definition */
+ 
+ struct retro_core_option_v2_category option_cats_us[] = {
++#if 0 /* Multitap: no Game Link options, see below */
+    {
+       "gb_link",
+       "Game Link",
+       "Change Game Link (multiplayer) settings."
+    },
++#endif
+    { NULL, NULL, NULL },
+ };
+ 
+@@ -834,7 +836,11 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "10"
+    },
+-#ifdef HAVE_NETWORK
++#if 0
++   /* Multitap: the Game Link options are left out. The link cable is
++    * always attached and the frontend decides what it is cabled to (with
++    * no link interface it stays empty, as Not Connected); the network
++    * modes are not offered. */
+    {
+       "gambatte_show_gb_link_settings",
+       "Show Game Link Settings",
+-- 
+2.53.0
+
