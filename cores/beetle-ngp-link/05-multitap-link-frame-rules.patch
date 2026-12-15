@@ -1,0 +1,330 @@
+# The link interface's frame rules (env 109), which 03 left in the env-94 model:
+# while the port is attached each retro_run covers a fixed span (one frame by
+# emulated time, not to vblank), with the frame-start advance and the
+# frame-end publish; past a grant it counts as stopped at the grant. RTS is
+# sent only inside retro_run (a reset says it at the next frame start); log
+# lines without stray digits, the topology at INFO, an RTS overflow logged.
+# Review C21, C24, C25.
+diff --git a/libretro.c b/libretro.c
+index 2ccbe8c..017bafe 100644
+--- a/libretro.c
++++ b/libretro.c
+@@ -96,6 +96,7 @@ extern int32_t ngpc_soundTS;
+ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
+ {
+    bool MeowMeow        = false;
++   bool framed          = false;
+ 
+    if(espec->VideoFormatChanged)
+       ngpgfx_set_pixel_format(NGPGfx, espec->surface->depth);
+@@ -106,6 +107,11 @@ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
+ 
+    ngpc_soundTS         = 0;
+ 
++   /* Linked: a fixed span (link.h), the frame that finished within it shown. */
++   framed = ngp_link_framed();
++   if (framed)
++      ngp_link_frame_start();
++
+    do
+    {
+       int32 timetime = (uint8)TLCS900h_interpret();
+@@ -126,7 +132,10 @@ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
+          z80_runtime -= z80rantime << 1;
+ 
+       }
+-   }while(!MeowMeow);
++   }while(framed ? !ngp_link_frame_done() : !MeowMeow);
++
++   if (framed)
++      ngp_link_frame_end();
+ 
+    espec->SoundBufSize = MDFNNGPCSOUND_Flush(sound_buf,
+          espec->SoundBufMaxSize);
+diff --git a/mednafen/ngp/link.c b/mednafen/ngp/link.c
+index e20385e..da2bcf0 100644
+--- a/mednafen/ngp/link.c
++++ b/mednafen/ngp/link.c
+@@ -10,7 +10,13 @@
+  * stamp, then the comms hooks hand it to the guest. Both machines rendezvous
+  * every grain, so neither can run more than a horizon ahead of the other and a
+  * byte always lands at the same emulated moment on the machine receiving it,
+- * whatever the host's threads did -- which is what netplay replays rely on. */
++ * whatever the host's threads did -- which is what netplay replays rely on.
++ *
++ * The link interface's frame rules (env 109, libretro_link.h): while the port
++ * is attached every retro_run covers LINK_SPAN ticks, ended by emulated time,
++ * not on vblank (ngp_link_framed); it starts with the frame-start advance at
++ * the tick the port stands at and ends with the frame-end publish at the
++ * frame-end tick. What an instruction ran past either is carried over. */
+ 
+ #include <string.h>
+ 
+@@ -31,6 +37,9 @@ extern retro_log_printf_t log_cb;
+  * scanline, 199 lines, 59.95 frames). */
+ #define LINK_CLOCK_RATE ((uint64_t)6144000)
+ 
++/* A linked retro_run: one video frame, 515 ticks a scanline, 199 lines. */
++#define LINK_SPAN ((uint64_t)(515 * 199))
++
+ /* Four scanlines. A byte at the 19200 baud every SNK title uses takes about
+  * 3200 ticks, so a byte is late by less than its own length; the BIOS polls the
+  * receiver once a scanline anyway. Each grain is a rendezvous between two
+@@ -58,11 +67,16 @@ static const struct retro_link_port_info link_port_info = {
+ };
+ static const struct retro_link_port_info *const link_port_list[] = {&link_port_info, NULL};
+ static retro_link_port_t *link_port;
+-static bool anchored;
+ static unsigned peers;
+ 
+ static uint64_t now;
+ static uint64_t limit;
++/* The frame: where this retro_run started (its frame-start advance's tick),
++ * the promise the bus holds, and whether a retro_run is in progress (the only
++ * place messages may be sent). */
++static uint64_t frame_start;
++static uint64_t promise;
++static bool in_run;
+ static uint64_t line_free;
+ /* When the byte a game last wrote to SC0BUF finishes shifting out; 0 = none.
+  * Kept even with no cable in: the UART completes into thin air regardless. */
+@@ -87,11 +101,7 @@ static uint8_t rts_val[RTS_MAX];
+ static uint64_t rts_tick[RTS_MAX];
+ static unsigned rts_count;
+ 
+-static void say(enum retro_log_level level, const char *msg, unsigned a, int b)
+-{
+-   if (log_cb)
+-      log_cb(level, msg, a, b);
+-}
++#define say(...) do { if (log_cb) log_cb(__VA_ARGS__); } while (0)
+ 
+ void ngp_link_init(retro_environment_t env)
+ {
+@@ -108,13 +118,14 @@ void ngp_link_start(void)
+    if (!link_if || link_port)
+       return;
+    link_port = link_if->attach(0, LINK_PROTOCOL, LINK_CLOCK_RATE);
+-   anchored = false;
+    peers = 0;
+    inbox_count = 0;
+    inbox_raised = 0;
+    limit = now;
++   frame_start = now;
++   promise = now;
+    if (!link_port)
+-      say(RETRO_LOG_WARN, "Link cable: the frontend refused port %u%d\n", 0, 0);
++      say(RETRO_LOG_WARN, "Link cable: the frontend refused port 0\n");
+ }
+ 
+ void ngp_link_stop(void)
+@@ -134,7 +145,9 @@ void ngp_link_reset(void)
+     * was in flight to the old machine goes. */
+    inbox_count = 0;
+    inbox_raised = 0;
+-   anchored = false;
++   /* Its RTS goes back to idle with the machine: said at the next frame
++    * start (never here, outside retro_run). */
++   rts_unsaid = true;
+ }
+ 
+ static void drop_front(void);
+@@ -157,6 +170,8 @@ static void pump(void)
+             rts_tick[rts_count] = tick;
+             rts_count++;
+          }
++         else
++            say(RETRO_LOG_WARN, "Link cable: RTS queue full, a change dropped\n");
+       }
+       else if (len == LINK_MSG_SIZE && buf[0] == LINK_MSG_BYTE)
+       {
+@@ -171,7 +186,7 @@ static void pump(void)
+             inbox_count++;
+          }
+          else
+-            say(RETRO_LOG_WARN, "Link cable: inbox full, byte dropped%u%d\n", 0, 0);
++            say(RETRO_LOG_WARN, "Link cable: inbox full, a byte dropped\n");
+       }
+       len = sizeof(buf);
+    }
+@@ -193,30 +208,72 @@ static void refresh_peers(void)
+       rts_unsaid = true;
+       inbox_count = 0;
+       inbox_raised = 0;
+-      anchored = false;
+-      say(RETRO_LOG_WARN, "Link cable: %u machine(s) on the wire, this one is %d\n",
+-          peers, id);
++      say(RETRO_LOG_INFO, "Link cable: %u machine(s) on the wire, this one is %d\n", peers, id);
+    }
+ }
+ 
+-static void rendezvous(void)
++static uint64_t min_u64(uint64_t a, uint64_t b)
++{
++   return a < b ? a : b;
++}
++
++/* One advance from `local` (where the port counts as standing): promises a
++ * grain ahead, asks up to that or the frame-end tick, whichever comes first.
++ * The frame-end publish asks for nothing: local = request = the frame end. */
++static void rendezvous(uint64_t local, bool frame_end_publish)
+ {
+    uint32_t wake = RETRO_LINK_WAKE_NONE;
++   uint64_t frame_end = frame_start + LINK_SPAN;
++   uint64_t request;
+    uint64_t grant;
+ 
+    refresh_peers();
+-   grant = link_if->advance(link_port, now, now + LINK_GRAIN, now + LINK_GRAIN, &wake);
+-   anchored = true;
++   if (promise < local + (frame_end_publish ? 0 : LINK_GRAIN))
++      promise = local + (frame_end_publish ? 0 : LINK_GRAIN);
++   request = frame_end_publish ? local : min_u64(local + LINK_GRAIN, frame_end);
++   grant = link_if->advance(link_port, local, promise, request, &wake);
+    pump();
++   if (frame_end_publish)
++      return;
+    if (rts_unsaid && peers >= 2)
+       ngp_link_set_rts(local_rts);
+ 
+    if (grant == RETRO_LINK_UNBOUNDED)
+       limit = now + LINK_GRAIN;       /* uncabled: look again a grain from now */
+-   else if (grant > now)
++   else if (grant > local)
+       limit = grant;
+    else
+-      limit = now + 1;                /* woken without a grant: ask again at once */
++      limit = local + 1;              /* woken without a grant: ask again at once */
++}
++
++bool ngp_link_framed(void)
++{
++   return link_port != NULL;
++}
++
++void ngp_link_frame_start(void)
++{
++   if (!link_port)
++      return;
++   in_run = true;
++   /* At the edge: what the last instruction ran past the frame end is run in
++    * this frame (now is ahead of frame_start by that much). */
++   rendezvous(frame_start, false);
++}
++
++bool ngp_link_frame_done(void)
++{
++   return now >= frame_start + LINK_SPAN;
++}
++
++void ngp_link_frame_end(void)
++{
++   uint64_t frame_end = frame_start + LINK_SPAN;
++   if (!link_port)
++      return;
++   rendezvous(frame_end, true);
++   frame_start = frame_end;
++   in_run = false;
+ }
+ 
+ void ngp_link_ran(unsigned ticks)
+@@ -225,8 +282,11 @@ void ngp_link_ran(unsigned ticks)
+    if (!link_port)
+       return;
+    now += ticks;
+-   if (now >= limit)
+-      rendezvous();
++   /* Past the grant (an instruction may finish beyond it): counts as stopped
++    * at the grant, and runs on with the carry. Never past the frame end: the
++    * frame-end publish covers that. */
++   if (now >= limit && now < frame_start + LINK_SPAN)
++      rendezvous(limit, false);
+ }
+ 
+ static void drop_front(void)
+@@ -278,14 +338,9 @@ static void send_msg(uint8_t type, uint8_t value, uint64_t tick)
+ {
+    uint8_t msg[LINK_MSG_SIZE];
+ 
+-   /* The first rendezvous anchors the origin the bus measures ticks from; a
+-    * message sent before it lands in the peer's far future. Asking for where
+-    * this machine already stands is granted at once. */
+-   if (!anchored)
+-   {
+-      link_if->advance(link_port, now, now + LINK_GRAIN, now, 0);
+-      anchored = true;
+-   }
++   /* Never below the promise the bus holds (it would raise it anyway). */
++   if (tick < promise)
++      tick = promise;
+    memset(msg, 0, sizeof(msg));
+    msg[0] = type;
+    msg[2] = value;
+@@ -303,7 +358,9 @@ void ngp_link_set_rts(uint8_t value)
+    if (value == local_rts && !rts_unsaid)
+       return;
+    local_rts = value;
+-   if (peers < 2)
++   /* Outside retro_run (a reset, a load) nothing may be sent: said at the
++    * next frame start. */
++   if (peers < 2 || !in_run)
+    {
+       rts_unsaid = true;
+       return;
+@@ -345,7 +402,7 @@ bool ngp_link_tx_done(void)
+ 
+ void system_comms_write(uint8_t data)
+ {
+-   if (!link_port || peers < 2)
++   if (!link_port || peers < 2 || !in_run)
+       return;
+ 
+    if (line_free < now + LINK_GRAIN)
+@@ -368,7 +425,6 @@ int ngp_link_StateAction(void *data, int load, int data_only)
+     * differ by nothing but how far the bus clock had run. */
+    int64_t limit_rel = limit > now ? (int64_t)(limit - now) : 0;
+    int64_t line_rel = line_free > now ? (int64_t)(line_free - now) : 0;
+-   uint8_t anchored_b = anchored;
+    uint8_t unsaid_b = rts_unsaid;
+    unsigned i;
+ 
+@@ -384,7 +440,6 @@ int ngp_link_StateAction(void *data, int load, int data_only)
+          SFVARN(tx_done_at, "tx_done_at"),
+          SFVARN(limit_rel, "limit_rel"),
+          SFVARN(line_rel, "line_rel"),
+-         SFVARN(anchored_b, "anchored"),
+          SFARRAYN(inbox, INBOX_MAX, "inbox"),
+          SFARRAY64N((uint64_t *)inbox_rel, INBOX_MAX, "inbox_rel"),
+          SFVARN(inbox_count, "inbox_count"),
+@@ -415,7 +470,11 @@ int ngp_link_StateAction(void *data, int load, int data_only)
+          rts_tick[i] = now + rts_rel[i];
+       limit = now + (limit_rel > 0 ? (uint64_t)limit_rel : 0);
+       line_free = now + (line_rel > 0 ? (uint64_t)line_rel : 0);
+-      anchored = anchored_b != 0;
++      /* The first retro_run after a load starts its frame here (the bus
++       * takes any ticks after a renumbering). */
++      frame_start = now;
++      if (promise < now)
++         promise = now;
+       rts_unsaid = unsaid_b != 0;
+       local_rts &= 1;
+       peer_rts &= 1;
+diff --git a/mednafen/ngp/link.h b/mednafen/ngp/link.h
+index 5c259e2..8e05454 100644
+--- a/mednafen/ngp/link.h
++++ b/mednafen/ngp/link.h
+@@ -14,6 +14,14 @@ void ngp_link_init(retro_environment_t env);
+ void ngp_link_start(void);
+ void ngp_link_stop(void);
+ void ngp_link_reset(void);
++/* While the port is attached (ngp_link_framed) a retro_run covers a fixed
++ * span, not one vblank: frame_start before emulating, run until frame_done,
++ * then frame_end (the link interface's frame-start advance and frame-end
++ * publish). */
++bool ngp_link_framed(void);
++void ngp_link_frame_start(void);
++bool ngp_link_frame_done(void);
++void ngp_link_frame_end(void);
+ /* Called after every CPU instruction with the ticks it took. */
+ void ngp_link_ran(unsigned ticks);
+ /* The next byte due that has not raised its receive interrupt yet. */
