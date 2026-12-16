@@ -1,0 +1,80 @@
+# EXT_LINK_WANTED (Multitap's libretro_extensions.h, 0x4D08; Andrés, 2026-12-16):
+# the game clocks a serial byte (internal clock) with nobody on the cable, and
+# the core tells the frontend, which may offer more consoles (piccolo's HOLD
+# START card). The byte reads 0xFF as before.
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index daeba6e..a8edc07 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -53,6 +53,18 @@ static retro_input_poll_t input_poll_cb;
+ static retro_input_state_t input_state_cb;
+ static retro_audio_sample_batch_t audio_batch_cb;
+ static retro_environment_t environ_cb;
++
++#ifdef HAVE_NETWORK
++/* Multitap's RETRO_ENVIRONMENT_EXT_LINK_WANTED (libretro_extensions.h in
++ * Multitap's host-libretro; PRIVATE, so other frontends answer false): the
++ * game clocked a byte on the cable and no peer is on it. The frontend may
++ * offer to plug more consoles in. */
++#define RETRO_ENVIRONMENT_EXT_LINK_WANTED (RETRO_ENVIRONMENT_PRIVATE | 0x4D08)
++static void link_wanted()
++{
++   environ_cb(RETRO_ENVIRONMENT_EXT_LINK_WANTED, (void*)"gb-sio");
++}
++#endif
+ static gambatte::video_pixel_t* video_buf;
+ #ifdef HAVE_NETWORK
+ /* While linked the PPU draws into video_buf_draw, and a finished frame
+@@ -1824,6 +1836,7 @@ void retro_init(void)
+       link.ports             = link_port_ptrs;
+       given = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link) ? &link : NULL;
+       gb_link_serial.setInterface(given, 0);
++      gb_link_serial.setWanted(link_wanted);
+       gb_link_infrared.setInterface(given, 1);
+       link_ports.setInterface(given);
+       link_ports.add(&gb_link_serial);
+diff --git a/libgambatte/libretro/link_serial.cpp b/libgambatte/libretro/link_serial.cpp
+index 8a49b76..0ce0f76 100644
+--- a/libgambatte/libretro/link_serial.cpp
++++ b/libgambatte/libretro/link_serial.cpp
+@@ -89,6 +89,7 @@ LinkSerial::LinkSerial()
+ 	, transferNumber_(0)
+ 	, numberSynced_(false)
+ 	, pendingCount_(0)
++	, wanted_(0)
+ {
+ 	memset(pending_, 0, sizeof(pending_));
+ }
+@@ -585,6 +586,8 @@ bool LinkSerial::check(unsigned char out, unsigned char &in, bool &fastCgb)
+ 
+ unsigned char LinkSerial::send(unsigned char data, bool fastCgb)
+ {
++	if (inChunk() && peers() < 2 && handle() && wanted_)
++		wanted_();   /* the game clocks a byte and nobody is on the cable */
+ 	if (!inChunk() || peers() < 2)
+ 		return 0xFF;
+ 
+diff --git a/libgambatte/libretro/link_serial.h b/libgambatte/libretro/link_serial.h
+index 80cc2d7..50e099a 100644
+--- a/libgambatte/libretro/link_serial.h
++++ b/libgambatte/libretro/link_serial.h
+@@ -99,6 +99,9 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 		/* SerialIO. */
+ 		virtual bool check(unsigned char out, unsigned char &in, bool &fastCgb);
+ 		virtual unsigned char send(unsigned char data, bool fastCgb);
++		/* Called when the game clocks a byte with nobody on the cable
++		 * (libretro.cpp: Multitap's EXT_LINK_WANTED). */
++		void setWanted(void (*wanted)()) { wanted_ = wanted; }
+ 		virtual void tick(unsigned long cc, bool doubleSpeed,
+ 		                  unsigned char sb, unsigned char sc);
+ 
+@@ -213,6 +216,9 @@ class LinkSerial : public gambatte::SerialIO, public LinkPortBase
+ 
+ 		Pending pending_[PENDING_MAX];
+ 		unsigned pendingCount_;
++
++		/* setWanted's (0: none). */
++		void (*wanted_)();
+ };
+ 
+ #endif

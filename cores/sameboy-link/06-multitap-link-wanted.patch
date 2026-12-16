@@ -1,0 +1,47 @@
+# EXT_LINK_WANTED (Multitap's libretro_extensions.h, 0x4D08; Andrés, 2026-12-16):
+# the game clocks a serial byte (internal clock) with nobody on the cable, and
+# the core tells the frontend, which may offer more consoles (piccolo's HOLD
+# START card). The byte reads 0xFF as before.
+diff --git a/libretro/link_sio.c b/libretro/link_sio.c
+index 9f43654..5eba04e 100644
+--- a/libretro/link_sio.c
++++ b/libretro/link_sio.c
+@@ -84,11 +84,18 @@ struct link_pending
+     uint32_t number;
+ };
+ 
++/* Multitap's RETRO_ENVIRONMENT_EXT_LINK_WANTED (libretro_extensions.h in
++   Multitap's host-libretro; PRIVATE, so other frontends answer false): the
++   game clocked a byte on the cable and no peer is on it. The frontend may
++   offer to plug more consoles in. */
++#define RETRO_ENVIRONMENT_EXT_LINK_WANTED (RETRO_ENVIRONMENT_PRIVATE | 0x4D08)
++
+ static struct
+ {
+     struct retro_link_interface iface;
+     bool have_iface;
+     retro_log_printf_t log;
++    retro_environment_t environ_cb;   /* for EXT_LINK_WANTED */
+     retro_link_port_t *handle;
+     GB_gameboy_t *gb;
+     uint8_t *io;                 /* the Game Boy's IO registers (SB, SC) */
+@@ -393,6 +400,11 @@ static void serial_bit_start(GB_gameboy_t *gb, bool bit_to_send)
+     link.master_bits = 0;
+     link.master_in = 0xFF;
+     if (!link.on_bus) {
++        /* The game clocks a byte and nobody is on the cable: the frontend
++           may offer more consoles (EXT_LINK_WANTED). */
++        if (link.handle && link.environ_cb) {
++            link.environ_cb(RETRO_ENVIRONMENT_EXT_LINK_WANTED, (void *)"gb-sio");
++        }
+         return;
+     }
+     due();
+@@ -438,6 +450,7 @@ bool link_sio_init(retro_environment_t environ_cb, retro_log_printf_t log)
+ {
+     memset(&link, 0, sizeof(link));
+     link.log = log;
++    link.environ_cb = environ_cb;
+     link.iface.interface_version = RETRO_LINK_INTERFACE_VERSION;
+     link.iface.ports = link_port_list;
+     link.have_iface = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link.iface);
