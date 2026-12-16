@@ -1,0 +1,130 @@
+# EXT_LINK_WANTED (Multitap's libretro_extensions.h, 0x4D08; Andrés, 2026-12-16):
+# mgba-link's 12 (the link bus: gba-sio and gb-sio) plus the direct link
+# (09's link_direct_gb.c): the game clocks a transfer with nobody on the
+# cable, and the core tells the frontend, which may offer more consoles
+# (piccolo's HOLD START card). The transfer goes on as before.
+diff --git a/src/platform/libretro/link_direct_gb.c b/src/platform/libretro/link_direct_gb.c
+index ff25066..07e5eb2 100644
+--- a/src/platform/libretro/link_direct_gb.c
++++ b/src/platform/libretro/link_direct_gb.c
+@@ -30,6 +30,11 @@
+ #define DIRECT_BOUND_FAST 192
+ #define DIRECT_IN_USE_HOLD 1048576
+ 
++/* Multitap's RETRO_ENVIRONMENT_EXT_LINK_WANTED (link_port.h has it too). */
++#ifndef RETRO_ENVIRONMENT_EXT_LINK_WANTED
++#define RETRO_ENVIRONMENT_EXT_LINK_WANTED (RETRO_ENVIRONMENT_PRIVATE | 0x4D08)
++#endif
++
+ static struct GB* _gb(struct GBDirectSIO* sio) {
+ 	return sio->d.p->p;
+ }
+@@ -263,6 +268,10 @@ static uint8_t _writeSC(struct GBSIODriver* driver, uint8_t value) {
+ 		sio->numberSynced = true;
+ 		_send(sio, DIRECT_CLOCK, sb, flags, taken, sio->transferNumber);
+ 		driver->p->pendingSB = taken;
++	} else if (GBRegisterSCIsEnable(value) && GBRegisterSCIsShiftClock(value) && sio->inFrame) {
++		/* The game clocks a byte and nobody is on the cable: the frontend
++		 * may offer more consoles. */
++		sio->environCb(RETRO_ENVIRONMENT_EXT_LINK_WANTED, (void*) "gb-sio");
+ 	}
+ 	_publishState(sio, sb, value);
+ 	return value;
+@@ -279,6 +288,7 @@ bool GBDirectSIOAttach(struct GBDirectSIO* sio, retro_environment_t environCb, s
+ 	sio->d.deinit = _deinit;
+ 	sio->d.writeSB = _writeSB;
+ 	sio->d.writeSC = _writeSC;
++	sio->environCb = environCb;
+ 	sio->timing = timing;
+ 	sio->span = span;
+ 	sio->cgb = cgb;
+diff --git a/src/platform/libretro/link_direct_gb.h b/src/platform/libretro/link_direct_gb.h
+index 1ebf7ff..41945ec 100644
+--- a/src/platform/libretro/link_direct_gb.h
++++ b/src/platform/libretro/link_direct_gb.h
+@@ -56,6 +56,7 @@ struct mCore;
+ struct GBDirectSIO {
+ 	struct GBSIODriver d;
+ 	struct retro_ext_direct_link ext;
++	retro_environment_t environCb; /* for EXT_LINK_WANTED */
+ 	struct mTiming* timing;
+ 	struct mTimingEvent event;
+ 	uint64_t now;
+diff --git a/src/platform/libretro/link_gb.c b/src/platform/libretro/link_gb.c
+index 774f4a3..afd2c22 100644
+--- a/src/platform/libretro/link_gb.c
++++ b/src/platform/libretro/link_gb.c
+@@ -236,6 +236,11 @@ static uint8_t _writeSC(struct GBSIODriver* driver, uint8_t value) {
+ 	struct GBLinkSIO* sio = (struct GBLinkSIO*) driver;
+ 	struct GB* gb = _gb(sio);
+ 	uint8_t sb = gb->memory.io[GB_REG_SB];
++	if (GBRegisterSCIsEnable(value) && GBRegisterSCIsShiftClock(value) && !LinkPortOnBus(sio->port)) {
++		/* The game clocks a byte and nobody is on the cable: the frontend
++		 * may offer more consoles (EXT_LINK_WANTED). */
++		LinkPortWanted(sio->port);
++	}
+ 	if (GBRegisterSCIsEnable(value) && GBRegisterSCIsShiftClock(value) && LinkPortOnBus(sio->port) &&
+ 	    LinkPortCanSend(sio->port)) {
+ 		/* This console clocks a transfer: mGBA has scheduled its bits, and
+diff --git a/src/platform/libretro/link_gba.c b/src/platform/libretro/link_gba.c
+index 22004bf..f76c48c 100644
+--- a/src/platform/libretro/link_gba.c
++++ b/src/platform/libretro/link_gba.c
+@@ -526,6 +526,12 @@ static bool _start(struct GBASIODriver* driver) {
+ 	uint32_t mask;
+ 	uint32_t number;
+ 	unsigned i;
++	if (_carried(sio->mode) && !_onBus(sio) &&
++	    (sio->mode == GBA_SIO_MULTI || GBASIONormalGetSc(driver->p->siocnt))) {
++		/* The game clocks a transfer and nobody is on the cable: the
++		 * frontend may offer more consoles (EXT_LINK_WANTED). */
++		LinkPortWanted(sio->port);
++	}
+ 	if (!_carried(sio->mode) || !_onBus(sio) || !LinkPortCanSend(sio->port)) {
+ 		/* mGBA times it and the game reads an unanswered cable. */
+ 		return true;
+diff --git a/src/platform/libretro/link_port.c b/src/platform/libretro/link_port.c
+index d6ddf28..a7e9bc1 100644
+--- a/src/platform/libretro/link_port.c
++++ b/src/platform/libretro/link_port.c
+@@ -21,8 +21,21 @@ static uint64_t _max(uint64_t a, uint64_t b) {
+ 	return a > b ? a : b;
+ }
+ 
++/* The frontend's environment callback, for LinkPortWanted (one core per
++ * console: a frontend running several loads a copy of the core for each). */
++static retro_environment_t _environment;
++static const char* _wantedProtocol;
++
++void LinkPortWanted(const struct LinkPort* port) {
++	if (port->handle && _environment) {
++		_environment(RETRO_ENVIRONMENT_EXT_LINK_WANTED, (void*) _wantedProtocol);
++	}
++}
++
+ bool LinkPortGetInterface(retro_environment_t environment, struct retro_link_interface* iface,
+                           const struct retro_link_port_info* const* ports) {
++	_environment = environment;
++	_wantedProtocol = ports && ports[0] ? ports[0]->protocol_id : NULL;
+ 	memset(iface, 0, sizeof(*iface));
+ 	iface->interface_version = RETRO_LINK_INTERFACE_VERSION;
+ 	iface->ports = ports;
+diff --git a/src/platform/libretro/link_port.h b/src/platform/libretro/link_port.h
+index 5c53145..18a0620 100644
+--- a/src/platform/libretro/link_port.h
++++ b/src/platform/libretro/link_port.h
+@@ -96,6 +96,14 @@ struct LinkPort {
+ };
+ 
+ /* retro_init: asks the frontend for the interface. False: no link bus. */
++/* Multitap's RETRO_ENVIRONMENT_EXT_LINK_WANTED (libretro_extensions.h in
++ * Multitap's host-libretro; PRIVATE, so other frontends answer false): the
++ * game started a transfer on its own clock and no peer is on the cable. The
++ * frontend may offer to plug more consoles in. Called each time; it keeps
++ * no state here. */
++#define RETRO_ENVIRONMENT_EXT_LINK_WANTED (RETRO_ENVIRONMENT_PRIVATE | 0x4D08)
++void LinkPortWanted(const struct LinkPort* port);
++
+ bool LinkPortGetInterface(retro_environment_t environment, struct retro_link_interface* iface,
+                           const struct retro_link_port_info* const* ports);
+ 
