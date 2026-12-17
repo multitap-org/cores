@@ -1,0 +1,61 @@
+# A savestate loaded on a GBA (Andrés, 2026-12-17): 01 restores the SIO mode
+# without telling the driver, so a state saved in MULTI left the link driver
+# in its old mode. The game never switches again (it already is in MULTI),
+# so the driver kept announcing the wrong mode: no card, and a console
+# started by hand never linked until RESET. After a load the driver takes the
+# mode from the machine (setMode when it differs) and, in MULTI alone, calls
+# EXT_LINK_WANTED (the card after loading, at most once a minute).
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index dc42424..4bcd169 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -1162,6 +1162,11 @@ bool retro_unserialize(const void* data, size_t size) {
+ 	vfm->close(vfm);
+ 	if (linkAttached) {
+ 		LinkPortReanchor(&linkPort);
++#ifdef M_CORE_GBA
++		if (core->platform(core) == mPLATFORM_GBA) {
++			GBALinkSIOStateLoaded(&linkGba, ((struct GBA*) core->board)->sio.mode);
++		}
++#endif
+ 	}
+ 	return success;
+ }
+diff --git a/src/platform/libretro/link_gba.c b/src/platform/libretro/link_gba.c
+index e30f4e5..22d43b5 100644
+--- a/src/platform/libretro/link_gba.c
++++ b/src/platform/libretro/link_gba.c
+@@ -672,6 +672,18 @@ static uint32_t _finishNormal32(struct GBASIODriver* driver) {
+ 	return data;
+ }
+ 
++void GBALinkSIOStateLoaded(struct GBALinkSIO* sio, enum GBASIOMode mode) {
++	/* The mode the state left: unchanged, a rewind or run-ahead load keeps
++	 * the transfer as it was; changed, as if the game had just set it (the
++	 * peers hear it, a transfer starts over). Either way a multiplayer game
++	 * loaded alone asks for the cable. */
++	if (sio->mode != mode) {
++		_setMode(&sio->d, mode);
++	} else {
++		_multiAlone(sio);
++	}
++}
++
+ void GBALinkSIOCreate(struct GBALinkSIO* sio, struct LinkPort* port) {
+ 	memset(sio, 0, sizeof(*sio));
+ 	sio->d.init = _init;
+diff --git a/src/platform/libretro/link_gba.h b/src/platform/libretro/link_gba.h
+index 1f6b3f6..7576b38 100644
+--- a/src/platform/libretro/link_gba.h
++++ b/src/platform/libretro/link_gba.h
+@@ -95,6 +95,10 @@ struct GBALinkSIO {
+ void GBALinkSIOCreate(struct GBALinkSIO* sio, struct LinkPort* port);
+ /* The LinkPortProtocol hooks this driver gives the port. */
+ void GBALinkSIOProtocol(struct GBALinkSIO* sio, struct LinkPortProtocol* protocol);
++/* A savestate was loaded: GBAIODeserialize restores the SIO mode without
++ * telling the driver (01's lockstep fix), so the driver takes it from the
++ * machine here. */
++void GBALinkSIOStateLoaded(struct GBALinkSIO* sio, enum GBASIOMode mode);
+ 
+ CXX_GUARD_END
+ 
