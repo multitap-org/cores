@@ -6,7 +6,7 @@ set -eu
 
 # Only the libretro core, and none of the optional libraries (zip, PNG,
 # SQLite, Lua, FFmpeg ...): the core needs only libc and libm, the same on
-# every platform. CMAKE_POLICY_VERSION_MINIMUM: mGBA 0.10.5 asks for CMake 3.1,
+# every platform. CMAKE_POLICY_VERSION_MINIMUM: mGBA asks for an old CMake minimum,
 # which CMake 4 refuses without it.
 # With a toolchain file (Android) the flags are in it; CMake would also add the
 # environment's a second time.
