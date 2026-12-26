@@ -16,11 +16,16 @@ means no flags). While RETRO_VIDEO_VIEWS_STATUS_PRESENTS is set:
    screen 0 at (0, 0) and the bottom screen as screen 1 at (0, 192 * s),
    each 256 * s x 192 * s with a 4:3 aspect, s being the resolution
    scale (1 in software, the internal resolution in OpenGL / compute);
- - the "next screen layout" hotkey does nothing;
+ - the "next screen layout" hotkey does nothing, and the input
+   descriptors go out again without it (R3);
  - every screen layout option is hidden (the layouts, their number, the
-   gap, the hybrid options and the secondary screen scale).
+   gap, the hybrid options and the secondary screen scale), and so is
+   "Show Screen Layout": the on-screen status leaves out "Layout n/m".
 When PRESENTS goes away, an empty map clears the views once and the
-player's layouts and options come back. Touch keeps working as before:
+player's layouts, options and descriptors come back.
+
+The on-screen status also stops going out when it has nothing to show:
+it counted its own terminator, so an empty line was sent every frame. Touch keeps working as before:
 the frontend reports the pointer in packed-frame terms.
 
 The bundled libretro.h doesn't have the call yet, so video_views.hpp
@@ -29,21 +34,24 @@ declares it with the same layout as libretro-common's.
 Multitap's addition for the melondsds core (multitap-org/cores), on top of
 melonDS DS v1.4.0.
 
- src/libretro/config/visibility.cpp | 14 +++---
+ src/libretro/config/visibility.cpp | 15 ++++---
  src/libretro/config/visibility.hpp |  4 ++
- src/libretro/core/core.cpp         | 47 ++++++++++++++++++++
+ src/libretro/core/core.cpp         | 51 +++++++++++++++++++++
  src/libretro/core/core.hpp         |  4 ++
+ src/libretro/core/tasks.cpp        |  7 ++-
+ src/libretro/input/input.cpp       | 23 ++++++++++
+ src/libretro/input/input.hpp       |  1 +
  src/libretro/screenlayout.cpp      |  5 ++-
  src/libretro/screenlayout.hpp      | 18 +++++++-
  src/libretro/video_views.hpp       | 71 ++++++++++++++++++++++++++++++
- 7 files changed, 155 insertions(+), 8 deletions(-)
+ 10 files changed, 189 insertions(+), 10 deletions(-)
  create mode 100644 src/libretro/video_views.hpp
 
 diff --git a/src/libretro/config/visibility.cpp b/src/libretro/config/visibility.cpp
-index 9d5c922..2f38de5 100644
+index 9d5c922..8581d89 100644
 --- a/src/libretro/config/visibility.cpp
 +++ b/src/libretro/config/visibility.cpp
-@@ -137,12 +137,16 @@ bool MelonDsDs::CoreOptionVisibility::Update() noexcept {
+@@ -137,12 +137,17 @@ bool MelonDsDs::CoreOptionVisibility::Update() noexcept {
          updated = true;
      }
  
@@ -56,13 +64,14 @@ index 9d5c922..2f38de5 100644
 -    if (!VisibilityInitialized || NumberOfShownScreenLayouts != oldNumberOfShownScreenLayouts) {
 +    if (!VisibilityInitialized || NumberOfShownScreenLayouts != oldNumberOfShownScreenLayouts || LayoutOptionsHidden != oldLayoutOptionsHidden) {
 +        set_option_visible(screen::NUMBER_OF_SCREEN_LAYOUTS, !LayoutOptionsHidden);
++        set_option_visible(osd::CURRENT_LAYOUT, !LayoutOptionsHidden);
          for (unsigned i = 0; i < screen::MAX_SCREEN_LAYOUTS; ++i) {
 -            set_option_visible(screen::SCREEN_LAYOUTS[i], i < NumberOfShownScreenLayouts);
 +            set_option_visible(screen::SCREEN_LAYOUTS[i], !LayoutOptionsHidden && i < NumberOfShownScreenLayouts);
          }
          updated = true;
      }
-@@ -160,9 +164,9 @@ bool MelonDsDs::CoreOptionVisibility::Update() noexcept {
+@@ -160,9 +165,9 @@ bool MelonDsDs::CoreOptionVisibility::Update() noexcept {
          anyVerticalLayouts |= !parsedLayout || LayoutSupportsScreenGap(*parsedLayout);
          anySecondaryScaleLayouts |= !parsedLayout || LayoutSupportsSecondaryScreenScale(*parsedLayout);
      }
@@ -98,17 +107,17 @@ index a098c8b..62c7387 100644
  }
  #endif // MELONDSDS_CONFIG_VISIBILITY_HPP
 diff --git a/src/libretro/core/core.cpp b/src/libretro/core/core.cpp
-index df32f07..e1c19dd 100644
+index df32f07..79025fa 100644
 --- a/src/libretro/core/core.cpp
 +++ b/src/libretro/core/core.cpp
-@@ -41,6 +41,7 @@
- 
+@@ -42,6 +42,7 @@
  #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
  #include "../render/opengl.hpp"
  #endif
 +#include "../video_views.hpp"
  
  using std::span;
+ using namespace melonDS::DSi_NAND;
 @@ -216,6 +217,7 @@ void MelonDsDs::CoreState::Run() noexcept {
  
      if (_renderState.Ready()) [[likely]] {
@@ -117,7 +126,7 @@ index df32f07..e1c19dd 100644
          _inputState.Update(Config, _screenLayout);
          _inputState.Apply(nds, _screenLayout, _micState, Config);
          // melonDS pulls microphone samples as it needs them
-@@ -284,6 +286,51 @@ void MelonDsDs::CoreState::Run() noexcept {
+@@ -284,6 +286,55 @@ void MelonDsDs::CoreState::Run() noexcept {
      }
  }
  
@@ -138,6 +147,10 @@ index df32f07..e1c19dd 100644
 +
 +        _optionVisibility.ViewsPresented = presented;
 +        UpdateOptionVisibility();
++
++        // The "next screen layout" hotkey does nothing while views are presented
++        retro::environment(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS,
++            (void*)(presented ? MelonDsDs::input_descriptors_views : MelonDsDs::input_descriptors));
 +
 +        if (!presented) {
 +            // Clear the map we sent
@@ -184,6 +197,81 @@ index bb52319..3dbe0f3 100644
          /// Tells the frontend about a change to our video output that \c SET_GEOMETRY can't express:
          /// a new maximum size (i.e. a new internal resolution),
          /// or a new OpenGL context (or no longer needing one).
+diff --git a/src/libretro/core/tasks.cpp b/src/libretro/core/tasks.cpp
+index 87bfa2a..9fa82bd 100644
+--- a/src/libretro/core/tasks.cpp
++++ b/src/libretro/core/tasks.cpp
+@@ -414,7 +414,8 @@ retro::task::TaskSpec MelonDsDs::CoreState::OnScreenDisplayTask() noexcept {
+                 // (kind of like a blinking "recording" light)
+             }
+ 
+-            if (Config.ShowCurrentLayout()) {
++            if (Config.ShowCurrentLayout() && !_screenLayout.ViewsPresented()) {
++                // Multitap: no layout to show while the frontend lays the screens out itself
+                 fmt::format_to(
+                     inserter,
+                     "{}Layout {}/{}",
+@@ -457,11 +458,13 @@ retro::task::TaskSpec MelonDsDs::CoreState::OnScreenDisplayTask() noexcept {
+                 }
+             }
+ 
++            // Multitap: nothing to show sends nothing (the size below counted the terminator)
++            bool anything = buf.size() > 0;
+             // fmt::format_to does not append a null terminator
+             buf.push_back('\0');
+ 
+ 
+-            if (buf.size() > 0) {
++            if (anything) {
+                 retro_message_ext message {
+                     .msg = buf.data(),
+                     .duration = 60,
+diff --git a/src/libretro/input/input.cpp b/src/libretro/input/input.cpp
+index 0b0b101..c211a2b 100644
+--- a/src/libretro/input/input.cpp
++++ b/src/libretro/input/input.cpp
+@@ -71,6 +71,29 @@ const struct retro_input_descriptor MelonDsDs::input_descriptors[] = {
+         {},
+ };
+ 
++// Multitap: the same, without "Next Screen Layout" (R3), for a frontend that
++// lays the screens out itself (RETRO_VIDEO_VIEWS_STATUS_PRESENTS): it does nothing then.
++const struct retro_input_descriptor MelonDsDs::input_descriptors_views[] = {
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_LEFT,   "Left"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_UP,     "Up"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_DOWN,   "Down"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_RIGHT,  "Right"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_A,      "A / ---"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_B,      "B / ---"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_SELECT, "Select"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_START,  "Start"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_R,      "R"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L,      "L"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_X,      "X / ---"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_Y,      "Y / Close Lid"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L2,     "Speedup/Slowdown Pointer+Enable Alternate Controls"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_R2,     "Touch Joystick"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L3,     "Microphone"},
++        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X,      "Pointer X"},
++        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y,      "Pointer Y"},
++        {},
++};
++
+ static const char *device_name(unsigned device) {
+     switch (device) {
+         case RETRO_DEVICE_NONE:
+diff --git a/src/libretro/input/input.hpp b/src/libretro/input/input.hpp
+index c37e7a6..2b36ed1 100644
+--- a/src/libretro/input/input.hpp
++++ b/src/libretro/input/input.hpp
+@@ -45,6 +45,7 @@ namespace MelonDsDs {
+     class ScreenLayoutData;
+     class MicrophoneState;
+     extern const struct retro_input_descriptor input_descriptors[];
++    extern const struct retro_input_descriptor input_descriptors_views[];
+ 
+     struct InputPollResult {
+         uint32_t JoypadButtons;
 diff --git a/src/libretro/screenlayout.cpp b/src/libretro/screenlayout.cpp
 index fb727c9..5484f3e 100644
 --- a/src/libretro/screenlayout.cpp
