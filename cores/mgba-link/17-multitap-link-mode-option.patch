@@ -1,0 +1,61 @@
+# The link mode as a core option (Andrés, 2026-12-26): mGBA Link Test joins
+# mGBA Link. 09's direct link stays the default wherever the frontend offers
+# it (piccolo), and mgba_link_mode, "Game Boy Link Mode (Experimental)" under
+# Input & Auxiliary Devices, picks the link bus instead. Read at load.
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index b605691..0e1a711 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -680,6 +680,17 @@ static uint64_t _linkSpan(void) {
+ 	return (uint64_t) core->frameCycles(core) * (uint64_t) core->timingFrequency(core) / (uint64_t) core->frequency(core);
+ }
+ 
++/* The core option mgba_link_mode: the Game Boy's direct link (the default)
++ * or the link bus. Read at load; every console of a session reads the same
++ * options. */
++static bool _linkModeDirect(void) {
++	struct retro_variable var = { .key = "mgba_link_mode", .value = NULL };
++	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
++		return strcmp(var.value, "bus") != 0;
++	}
++	return true;
++}
++
+ /* At load, once the console is reset: a frontend that hosts a link bus gets
+  * the console's serial port on it. */
+ static void _linkAttach(void) {
+@@ -708,7 +719,8 @@ static void _linkAttach(void) {
+ 		if (gb->model & GB_MODEL_SGB) {
+ 			return;
+ 		}
+-		if (GBDirectSIOAttach(&directGb, environCallback, core->timing, _linkSpan(),
++		if (_linkModeDirect() &&
++		    GBDirectSIOAttach(&directGb, environCallback, core->timing, _linkSpan(),
+ 		                      (gb->model & GB_MODEL_CGB) != 0)) {
+ 			GBSIOSetDriver(&gb->sio, &directGb.d);
+ 			directAttached = true;
+diff --git a/src/platform/libretro/libretro_core_options.h b/src/platform/libretro/libretro_core_options.h
+index f0a4b3f..2adbbf0 100644
+--- a/src/platform/libretro/libretro_core_options.h
++++ b/src/platform/libretro/libretro_core_options.h
+@@ -266,6 +266,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "OFF"
+    },
++   {
++      "mgba_link_mode",
++      "Game Boy Link Mode (Experimental)",
++      NULL,
++      "How the link cable joins Game Boy and Game Boy Color consoles when the frontend runs several of them. Direct takes turns between the consoles on one thread and is faster. Link Bus uses the same cable as the Game Boy Advance. Every console needs the same mode. A change takes effect when the game loads again.",
++      NULL,
++      "input",
++      {
++         { "direct", "Direct" },
++         { "bus",    "Link Bus" },
++         { NULL, NULL },
++      },
++      "direct"
++   },
+    {
+       "mgba_idle_optimization",
+       "Idle Loop Removal",

@@ -7,7 +7,7 @@ index 628a35d..bc1fbdc 100644
  #endif
  	info->library_version = projectVersion;
 -	info->library_name = projectName;
-+	info->library_name = "mGBA Link Test";
++	info->library_name = "mGBA Link";
  	info->block_extract = false;
  }
  
