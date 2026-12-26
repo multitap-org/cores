@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Sat, 26 Dec 2026 16:00:00 -0500
+Subject: [PATCH] libretro: a controller for each console, the Game Boy's its own
+
+The core declares its controller once it knows the console: "Nintendo
+Game Boy" (the name, id and buttons of SameBoy's, Gearboy's and
+Gambatte's) or "Nintendo Game Boy Advance". The input descriptors go out
+then too: a Game Boy game no longer lists L, R and the solar sensor.
+Input itself is unchanged.
+
+---
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index fd956ba..fd41041 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -467,23 +467,6 @@ void retro_init(void) {
+ #endif
+ 	environCallback(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt);
+ 
+-	struct retro_input_descriptor inputDescriptors[] = {
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "A" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "B" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "Left" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP, "Up" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "Down" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "R" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "L" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Brighten Solar Sensor" },
+-		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Darken Solar Sensor" },
+-		{ 0 }
+-	};
+-	environCallback(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, &inputDescriptors);
+-
+ 	useBitmasks = environCallback(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL);
+ 
+ 	// TODO: RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME when BIOS booting is supported
+@@ -958,6 +941,43 @@ void retro_reset(void) {
+ 	_setupMaps(core);
+ }
+ 
++// The controller of the console that runs, on the one port there is. A Game
++// Boy's has the name, id and buttons of SameBoy's, Gearboy's and Gambatte's.
++static void _describeController(void) {
++	static const struct retro_controller_description gbController = { "Nintendo Game Boy", RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0) };
++	static const struct retro_controller_description gbaController = { "Nintendo Game Boy Advance", RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0) };
++	bool gba = true;
++#ifdef M_CORE_GB
++	gba = core->platform(core) != mPLATFORM_GB;
++#endif
++	const struct retro_controller_info ports[] = {
++		{ gba ? &gbaController : &gbController, 1 },
++		{ 0 }
++	};
++	environCallback(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*) ports);
++
++	// The Game Boy's come first; the rest is the Game Boy Advance's.
++	struct retro_input_descriptor inputDescriptors[] = {
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "A" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "B" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT, "Left" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP, "Up" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "Down" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "R" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "L" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Brighten Solar Sensor" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Darken Solar Sensor" },
++		{ 0 }
++	};
++	if (!gba) {
++		memset(&inputDescriptors[8], 0, sizeof(inputDescriptors[8]));
++	}
++	environCallback(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, inputDescriptors);
++}
++
+ bool retro_load_game(const struct retro_game_info* game) {
+ 	struct VFile* rom;
+ 	if (game->data) {
+@@ -1106,6 +1126,7 @@ bool retro_load_game(const struct retro_game_info* game) {
+ 
+ 	core->reset(core);
+ 	_setupMaps(core);
++	_describeController();
+ 	_linkAttach();
+ 
+ 	return true;

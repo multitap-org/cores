@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Sat, 26 Dec 2026 16:00:00 -0500
+Subject: [PATCH] libretro: the Game Boy controller, with its own buttons
+
+Every Multitap core that plays the Game Boy offers the same controller:
+"Nintendo Game Boy", RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0) (the
+name and id SameBoy and Gearboy already use), with Up, Down, Left, Right,
+A, B, Select and Start. The core declared none before. Its other buttons
+go: turbo (X, Y; and its period option), the palette (L, R; still a core
+option) and fast forward (R2) are the frontend's.
+
+---
+diff --git a/libgambatte/libretro/libretro.cpp b/libgambatte/libretro/libretro.cpp
+index 15b042c..d12d366 100644
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -1504,12 +1504,12 @@ static void update_input_state(void)
+ {
+    unsigned i;
+    unsigned res                = 0;
+-   bool turbo_a                = false;
+-   bool turbo_b                = false;
+-   bool palette_prev           = false;
+-   bool palette_next           = false;
+-   bool palette_switch_enabled = (libretro_supports_set_variable &&
+-         internal_palette_active);
++   /* Never set: only the Game Boy's own buttons are read. Turbo is the
++    * frontend's, the palette is a core option */
++   const bool turbo_a          = false;
++   const bool turbo_b          = false;
++   const bool palette_prev     = false;
++   const bool palette_next     = false;
+ 
+    if (libretro_supports_bitmasks)
+    {
+@@ -1520,14 +1520,6 @@ static void update_input_state(void)
+       libretro_ff_enabled = libretro_supports_ff_override &&
+             (ret & (1 << RETRO_DEVICE_ID_JOYPAD_R2));
+ 
+-      turbo_a = (ret & (1 << RETRO_DEVICE_ID_JOYPAD_X));
+-      turbo_b = (ret & (1 << RETRO_DEVICE_ID_JOYPAD_Y));
+-
+-      if (palette_switch_enabled)
+-      {
+-         palette_prev = (bool)(ret & (1 << RETRO_DEVICE_ID_JOYPAD_L));
+-         palette_next = (bool)(ret & (1 << RETRO_DEVICE_ID_JOYPAD_R));
+-      }
+    }
+    else
+    {
+@@ -1537,14 +1529,6 @@ static void update_input_state(void)
+       libretro_ff_enabled = libretro_supports_ff_override &&
+             input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2);
+ 
+-      turbo_a = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X);
+-      turbo_b = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y);
+-
+-      if (palette_switch_enabled)
+-      {
+-         palette_prev = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L);
+-         palette_next = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R);
+-      }
+    }
+ 
+    if (!up_down_allowed)
+@@ -1747,9 +1731,8 @@ void retro_init(void)
+    if (environ_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL))
+       libretro_supports_bitmasks = true;
+ 
++   /* Fast forward is the frontend's, not a button of the core's */
+    libretro_supports_ff_override = false;
+-   if (environ_cb(RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE, NULL))
+-      libretro_supports_ff_override = true;
+ }
+ 
+ void retro_deinit(void)
+@@ -1804,6 +1787,17 @@ void retro_set_environment(retro_environment_t cb)
+    libretro_set_core_options(environ_cb, &option_categories);
+    libretro_supports_option_categories |= option_categories;
+ 
++   /* The same controller as SameBoy's and Gearboy's: its name, id and
++    * buttons, on the one port there is */
++   static const struct retro_controller_description controllers[] = {
++      { "Nintendo Game Boy", RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0) },
++   };
++   static const struct retro_controller_info ports[] = {
++      { controllers, 1 },
++      { NULL, 0 },
++   };
++   environ_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*)ports);
++
+ #ifdef HAVE_NETWORK
+    /* If frontend supports core option categories,
+     * gambatte_show_gb_link_settings is unused and
+@@ -2670,81 +2664,18 @@ bool retro_load_game(const struct retro_game_info *info)
+       gambatte_log(RETRO_LOG_INFO, "Rumble environment not supported.\n");
+ 
+    struct retro_input_descriptor desc[] = {
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "D-Pad Left" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,     "D-Pad Up" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,   "D-Pad Down" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT,  "D-Pad Right" },
++      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "Left" },
++      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,     "Up" },
++      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,   "Down" },
++      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT,  "Right" },
+       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,      "B" },
+       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,      "A" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y,      "Turbo B" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,      "Turbo A" },
+       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
+       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START,  "Start" },
+       { 0 },
+    };
+ 
+-   struct retro_input_descriptor desc_ff[] = { /* ff: fast forward */
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "D-Pad Left" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,     "D-Pad Up" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,   "D-Pad Down" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT,  "D-Pad Right" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,      "B" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,      "A" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y,      "Turbo B" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,      "Turbo A" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START,  "Start" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2,     "Fast Forward" },
+-      { 0 },
+-   };
+-
+-   struct retro_input_descriptor desc_ps[] = { /* ps: palette switching */
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "D-Pad Left" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,     "D-Pad Up" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,   "D-Pad Down" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT,  "D-Pad Right" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,      "B" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,      "A" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y,      "Turbo B" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,      "Turbo A" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START,  "Start" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L,      "Prev. Internal Palette" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,      "Next Internal Palette" },
+-      { 0 },
+-   };
+-
+-   struct retro_input_descriptor desc_ff_ps[] = { /* ff: fast forward, ps: palette switching */
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "D-Pad Left" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,     "D-Pad Up" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,   "D-Pad Down" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT,  "D-Pad Right" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,      "B" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,      "A" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y,      "Turbo B" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,      "Turbo A" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START,  "Start" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L,      "Prev. Internal Palette" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,      "Next Internal Palette" },
+-      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2,     "Fast Forward" },
+-      { 0 },
+-   };
+-
+-   if (libretro_supports_ff_override)
+-   {
+-      if (libretro_supports_set_variable)
+-         environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc_ff_ps);
+-      else
+-         environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc_ff);
+-   }
+-   else
+-   {
+-      if (libretro_supports_set_variable)
+-         environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc_ps);
+-      else
+-         environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+-   }
++   environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+ 
+ #if defined(VIDEO_RGB565) || defined(VIDEO_ABGR1555)
+    enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_RGB565;
+diff --git a/libgambatte/libretro/libretro_core_options.h b/libgambatte/libretro/libretro_core_options.h
+index 84213f7..e4cf669 100644
+--- a/libgambatte/libretro/libretro_core_options.h
++++ b/libgambatte/libretro/libretro_core_options.h
+@@ -682,135 +682,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "disabled"
+    },
+-   {
+-      "gambatte_turbo_period",
+-      "Turbo Button Period",
+-      NULL,
+-      "Specify the repeat interval (in frames) when holding down the Turbo A/B buttons.",
+-      NULL,
+-      NULL,
+-      {
+-         { "4",   NULL },
+-         { "5",   NULL },
+-         { "6",   NULL },
+-         { "7",   NULL },
+-         { "8",   NULL },
+-         { "9",   NULL },
+-         { "10",  NULL },
+-         { "11",  NULL },
+-         { "12",  NULL },
+-         { "13",  NULL },
+-         { "14",  NULL },
+-         { "15",  NULL },
+-         { "16",  NULL },
+-         { "17",  NULL },
+-         { "18",  NULL },
+-         { "19",  NULL },
+-         { "20",  NULL },
+-         { "21",  NULL },
+-         { "22",  NULL },
+-         { "23",  NULL },
+-         { "24",  NULL },
+-         { "25",  NULL },
+-         { "26",  NULL },
+-         { "27",  NULL },
+-         { "28",  NULL },
+-         { "29",  NULL },
+-         { "30",  NULL },
+-         { "31",  NULL },
+-         { "32",  NULL },
+-         { "33",  NULL },
+-         { "34",  NULL },
+-         { "35",  NULL },
+-         { "36",  NULL },
+-         { "37",  NULL },
+-         { "38",  NULL },
+-         { "39",  NULL },
+-         { "40",  NULL },
+-         { "41",  NULL },
+-         { "42",  NULL },
+-         { "43",  NULL },
+-         { "44",  NULL },
+-         { "45",  NULL },
+-         { "46",  NULL },
+-         { "47",  NULL },
+-         { "48",  NULL },
+-         { "49",  NULL },
+-         { "50",  NULL },
+-         { "51",  NULL },
+-         { "52",  NULL },
+-         { "53",  NULL },
+-         { "54",  NULL },
+-         { "55",  NULL },
+-         { "56",  NULL },
+-         { "57",  NULL },
+-         { "58",  NULL },
+-         { "59",  NULL },
+-         { "60",  NULL },
+-         { "61",  NULL },
+-         { "62",  NULL },
+-         { "63",  NULL },
+-         { "64",  NULL },
+-         { "65",  NULL },
+-         { "66",  NULL },
+-         { "67",  NULL },
+-         { "68",  NULL },
+-         { "69",  NULL },
+-         { "70",  NULL },
+-         { "71",  NULL },
+-         { "72",  NULL },
+-         { "73",  NULL },
+-         { "74",  NULL },
+-         { "75",  NULL },
+-         { "76",  NULL },
+-         { "77",  NULL },
+-         { "78",  NULL },
+-         { "79",  NULL },
+-         { "80",  NULL },
+-         { "81",  NULL },
+-         { "82",  NULL },
+-         { "83",  NULL },
+-         { "84",  NULL },
+-         { "85",  NULL },
+-         { "86",  NULL },
+-         { "87",  NULL },
+-         { "88",  NULL },
+-         { "89",  NULL },
+-         { "90",  NULL },
+-         { "91",  NULL },
+-         { "92",  NULL },
+-         { "93",  NULL },
+-         { "94",  NULL },
+-         { "95",  NULL },
+-         { "96",  NULL },
+-         { "97",  NULL },
+-         { "98",  NULL },
+-         { "99",  NULL },
+-         { "100", NULL },
+-         { "101", NULL },
+-         { "102", NULL },
+-         { "103", NULL },
+-         { "104", NULL },
+-         { "105", NULL },
+-         { "106", NULL },
+-         { "107", NULL },
+-         { "108", NULL },
+-         { "109", NULL },
+-         { "110", NULL },
+-         { "111", NULL },
+-         { "112", NULL },
+-         { "113", NULL },
+-         { "114", NULL },
+-         { "115", NULL },
+-         { "116", NULL },
+-         { "117", NULL },
+-         { "118", NULL },
+-         { "119", NULL },
+-         { "120", NULL },
+-         { NULL, NULL },
+-      },
+-      "4"
+-   },
++
+    {
+       "gambatte_rumble_level",
+       "Controller Rumble Strength",
