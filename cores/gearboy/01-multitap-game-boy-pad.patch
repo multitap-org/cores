@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Sat, 26 Dec 2026 16:00:00 -0500
+Subject: [PATCH] libretro: "Nintendo Game Boy" comes first, without "Joypad Auto"
+
+"Joypad Auto" was the Game Boy controller under another name (the core
+treats both ids the same), and the one a frontend starts with. Without it
+the core's own is the first and only pad, as in the other Game Boy cores.
+A frontend that sends the plain joypad still plays.
+
+---
+diff --git a/platforms/libretro/libretro.cpp b/platforms/libretro/libretro.cpp
+index 0e4793c..cec2345 100644
+--- a/platforms/libretro/libretro.cpp
++++ b/platforms/libretro/libretro.cpp
+@@ -292,16 +292,15 @@ void retro_set_environment(retro_environment_t cb)
+         log_cb = fallback_log;
+ 
+     static const struct retro_controller_description controllers[] = {
+-        { "Joypad Auto", RETRO_DEVICE_JOYPAD },
+-        { "Joypad Port Empty", RETRO_DEVICE_NONE },
+         { "Nintendo Game Boy", RETRO_DEVICE_GAMEBOY },
++        { "Joypad Port Empty", RETRO_DEVICE_NONE },
+     };
+ 
+     static const struct retro_controller_info ports[] = {
+-        { controllers, 3 },
+-        { controllers, 3 },
+-        { controllers, 3 },
+-        { controllers, 3 },
++        { controllers, 2 },
++        { controllers, 2 },
++        { controllers, 2 },
++        { controllers, 2 },
+         { NULL, 0 },
+     };
+ 
