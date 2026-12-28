@@ -13,6 +13,11 @@
 # build with what the downloader needs (name, version, license, free, size,
 # SHA-256 ...). The server's publisher turns the manifest into signed indexes.
 #
+# build= tells two builds of a core apart when they must behave the same
+# (netplay checks that host and guest run the same build): a hash of every
+# file in cores/<core>/ (core.cfg with its commit, our patches, deps.cfg,
+# build.sh), so a new patch changes it while the upstream commit stays.
+#
 # The CI builds only the cores that changed (scripts/changed-cores.sh). The
 # previous release folder (the latest release's files, manifest.cfg
 # included) brings the rest: each of its blocks this run didn't build is
@@ -39,6 +44,13 @@ sha256_of() {
 
 size_of() {
     wc -c < "$1" | tr -d ' '
+}
+
+# build_id CORE: 16 hex digits, the same for the same cores/<core>/ files.
+build_id() {
+    (cd "$repo_root/cores/$1" && find . -type f | LC_ALL=C sort | while read -r f; do
+        printf '%s %s\n' "$f" "$(sha256_of "$f")"
+    done) | sha256sum | cut -c 1-16
 }
 
 for dir in "$artifacts"/*/; do
@@ -102,6 +114,7 @@ for dir in "$artifacts"/*/; do
         echo "file=$library_name"
         echo "version=$(cfg_get "$cfg" tag)"
         echo "commit=$commit"
+        echo "build=$(build_id "$core")"
         echo "license=$(cfg_get "$cfg" license)"
         echo "free=$(cfg_get "$cfg" free)"
         echo "type=$(cfg_get "$cfg" type)"
@@ -151,8 +164,17 @@ for block in "$blocks"/*; do
     if [ ! -f "$out/$source_name" ]; then
         cp "$previous/$source_name" "$out/$source_name"
     fi
-    # The block as it was, blank lines between blocks as above.
-    { echo ""; grep -v '^$' "$block"; } >> "$manifest"
+    # The block as it was, blank lines between blocks as above. The CI rebuilds
+    # a core whose folder changed, so a kept block's build= is the folder's
+    # now; a block from before build= existed gets it after commit=.
+    build=$(build_id "$core")
+    if grep -q '^build=' "$block"; then
+        [ "$(cfg_get "$block" build)" = "$build" ] ||
+            die "$header: the previous release has build $(cfg_get "$block" build), cores/$core is $build, and this run didn't build it"
+        { echo ""; grep -v '^$' "$block"; } >> "$manifest"
+    else
+        { echo ""; grep -v '^$' "$block" | sed "/^commit=/a build=$build"; } >> "$manifest"
+    fi
     echo "release: $header kept from the previous release ($asset)"
 done
 rm -rf "$blocks"
