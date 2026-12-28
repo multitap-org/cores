@@ -1,0 +1,137 @@
+# No cursor of the core's own on the right stick (Andrés, 2026-12-27: "eso no
+# debe ir en el core, eso hay que eliminar en nuestros parches"). The touch
+# screen comes from the frontend's pointer alone (Touch Mode fixed to Pointer):
+# piccolo moves the port's cursor with the right stick, R2 touches. The
+# options Touch Mode and the joystick cursor's deadzone, speed, response and
+# speedup go. The descriptors lose R2 "Touch Joystick" and the right stick's
+# "Pointer X / Y", and name the pointer instead (Touch Screen X / Y, Touch),
+# so the remapper still has a row for the touch screen. L2 stays as
+# "Alternate Controls": L2 + Y closes the lid until that has its replacement.
+diff --git a/src/libretro/config/config.cpp b/src/libretro/config/config.cpp
+index 641ce91..ebdb75c 100644
+--- a/src/libretro/config/config.cpp
++++ b/src/libretro/config/config.cpp
+@@ -97,10 +97,6 @@ const char* const DEFAULT_DSI_SDCARD_IMAGE_NAME = "dsi_sd_card.bin";
+ const char* const DEFAULT_DSI_SDCARD_DIR_NAME = "dsi_sd_card";
+ 
+ const initializer_list<unsigned> CURSOR_TIMEOUTS = {1, 2, 3, 5, 10, 15, 20, 30, 60};
+-const initializer_list<int> JOYSTICK_CURSOR_DEADZONES = {0, 5, 10, 15, 20, 25, 30, 35};
+-const initializer_list<int> JOYSTICK_CURSOR_MAXSPEEDS = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+-const initializer_list<int> JOYSTICK_CURSOR_RESPONSES = {100, 200};
+-const initializer_list<int> JOYSTICK_CURSOR_SPEEDUPS = {33, 50, 66, 150, 200, 250, 300};
+ const initializer_list<unsigned> DS_POWER_OK_THRESHOLDS = {0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+ const initializer_list<unsigned> POWER_UPDATE_INTERVALS = {1, 2, 3, 5, 10, 15, 20, 30, 60};
+ const initializer_list<uint16_t> RUMBLE_INTENSITY_VALUES = {0, 6554, 13107, 19661, 26214, 32768, 39321, 45875, 52428, 58982, 65535};
+@@ -788,40 +784,10 @@ static void MelonDsDs::config::ParseScreenOptions(CoreConfig& config) noexcept {
+         config.SetCursorTimeout(3);
+     }
+ 
+-    if (optional<MelonDsDs::TouchMode> value = ParseTouchMode(get_variable(TOUCH_MODE))) {
+-        config.SetTouchMode(*value);
+-    } else {
+-        retro::warn("Failed to get value for {}; defaulting to {}", TOUCH_MODE, values::AUTO);
+-        config.SetTouchMode(TouchMode::Auto);
+-    }
+-
+-    if (optional<int> value = ParseIntegerInList<int>(get_variable(JOYSTICK_CURSOR_DEADZONE), JOYSTICK_CURSOR_DEADZONES)) {
+-        config.SetJoystickCursorDeadzone(*value);
+-    } else {
+-        retro::warn("Failed to get value for {}; defaulting to {}", JOYSTICK_CURSOR_DEADZONE, 0.05);
+-        config.SetJoystickCursorDeadzone(5);
+-    }
+-
+-    if (optional<int> value = ParseIntegerInList<int>(get_variable(JOYSTICK_CURSOR_MAXSPEED), JOYSTICK_CURSOR_MAXSPEEDS)) {
+-        config.SetJoystickCursorMaxSpeed(*value);
+-    } else {
+-        retro::warn("Failed to get value for {}; defaulting to {}", JOYSTICK_CURSOR_MAXSPEED, 3);
+-        config.SetJoystickCursorMaxSpeed(3);
+-    }
+-
+-    if (optional<int> value = ParseIntegerInList<int>(get_variable(JOYSTICK_CURSOR_RESPONSE), JOYSTICK_CURSOR_RESPONSES)) {
+-        config.SetJoystickCursorResponse(*value);
+-    } else {
+-        retro::warn("Failed to get value for {}; defaulting to {}", JOYSTICK_CURSOR_RESPONSE, 2);
+-        config.SetJoystickCursorResponse(200);
+-    }
+-
+-    if (optional<int> value = ParseIntegerInList<int>(get_variable(JOYSTICK_CURSOR_SPEEDUP), JOYSTICK_CURSOR_SPEEDUPS)) {
+-        config.SetJoystickCursorSpeedup(*value);
+-    } else {
+-        retro::warn("Failed to get value for {}; defaulting to {}", JOYSTICK_CURSOR_SPEEDUP, 200);
+-        config.SetJoystickCursorSpeedup(200);
+-    }
++    // Multitap: the touch screen comes from the frontend's pointer only. The
++    // core's own cursor on the right stick (R2 to touch, L2 to speed it up) and
++    // its options are gone; the frontend moves the pointer with whatever it maps.
++    config.SetTouchMode(TouchMode::Pointer);
+ 
+     if (optional<MelonDsDs::CursorMode> value = ParseCursorMode(get_variable(SHOW_CURSOR))) {
+         config.SetCursorMode(*value);
+diff --git a/src/libretro/config/definitions.hpp b/src/libretro/config/definitions.hpp
+index 8f0f52d..a7f2080 100644
+--- a/src/libretro/config/definitions.hpp
++++ b/src/libretro/config/definitions.hpp
+@@ -60,11 +60,6 @@ namespace MelonDsDs::config::definitions {
+ 
+         ShowCursor,
+         CursorTimeout,
+-        TouchMode,
+-        JoystickCursorDeadzone,
+-        JoystickCursorMaxSpeed,
+-        JoystickCursorResponse,
+-        JoystickCursorSpeedup,
+         NumberOfScreenLayouts,
+         ScreenLayout1,
+         ScreenLayout2,
+diff --git a/src/libretro/input/input.cpp b/src/libretro/input/input.cpp
+index c211a2b..9117f10 100644
+--- a/src/libretro/input/input.cpp
++++ b/src/libretro/input/input.cpp
+@@ -62,12 +62,12 @@ const struct retro_input_descriptor MelonDsDs::input_descriptors[] = {
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L,      "L"},
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_X,      "X / ---"},
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_Y,      "Y / Close Lid"},
+-        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L2,     "Speedup/Slowdown Pointer+Enable Alternate Controls"},
+-        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_R2,     "Touch Joystick"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L2,     "Alternate Controls"},
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L3,     "Microphone"},
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_R3,     "Next Screen Layout"},
+-        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X,      "Pointer X"},
+-        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y,      "Pointer Y"},
++        {0, RETRO_DEVICE_POINTER, 0,                              RETRO_DEVICE_ID_POINTER_X,       "Touch Screen X"},
++        {0, RETRO_DEVICE_POINTER, 0,                              RETRO_DEVICE_ID_POINTER_Y,       "Touch Screen Y"},
++        {0, RETRO_DEVICE_POINTER, 0,                              RETRO_DEVICE_ID_POINTER_PRESSED, "Touch"},
+         {},
+ };
+ 
+@@ -86,11 +86,11 @@ const struct retro_input_descriptor MelonDsDs::input_descriptors_views[] = {
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L,      "L"},
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_X,      "X / ---"},
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_Y,      "Y / Close Lid"},
+-        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L2,     "Speedup/Slowdown Pointer+Enable Alternate Controls"},
+-        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_R2,     "Touch Joystick"},
++        {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L2,     "Alternate Controls"},
+         {0, RETRO_DEVICE_JOYPAD, 0,                               RETRO_DEVICE_ID_JOYPAD_L3,     "Microphone"},
+-        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X,      "Pointer X"},
+-        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y,      "Pointer Y"},
++        {0, RETRO_DEVICE_POINTER, 0,                              RETRO_DEVICE_ID_POINTER_X,       "Touch Screen X"},
++        {0, RETRO_DEVICE_POINTER, 0,                              RETRO_DEVICE_ID_POINTER_Y,       "Touch Screen Y"},
++        {0, RETRO_DEVICE_POINTER, 0,                              RETRO_DEVICE_ID_POINTER_PRESSED, "Touch"},
+         {},
+ };
+ 
+@@ -131,13 +131,7 @@ void InputState::Update(const CoreConfig& config, const ScreenLayoutData& layout
+     InputPollResult pollResult;
+ 
+     pollResult.JoypadButtons = retro::joypad_state(0);
+-    if (_touchMode == TouchMode::Joystick || _touchMode == TouchMode::Auto) {
+-        // We don't yet know if the player is using the touch screen with a joypad or a pointer,
+-        // so if the touch mode is Auto then we need to check both.
+-
+-        pollResult.AnalogCursorDirection = retro::analog_state(0, RETRO_DEVICE_INDEX_ANALOG_RIGHT);
+-    }
+-
++    // Multitap: no cursor on the right stick (config.cpp); touch is the pointer's.
+     if (_touchMode == TouchMode::Pointer || _touchMode == TouchMode::Auto) {
+         pollResult.PointerPressed = retro::input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+         pollResult.PointerPosition.x = retro::input_state(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
