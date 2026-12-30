@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Wed, 30 Dec 2026 00:10:00 -0500
+Subject: [PATCH] The web build: libc++'s iterators, and no direct-mode Wi-Fi
+
+Emscripten's libc++ wraps std::array's and std::string_view's iterators
+(__wrap_iter), where libstdc++ and the NDK's libc++ hand out plain
+pointers. The core option lookups take the element's address (&*), and
+from_chars and the cheat tokenizer get data() pointers.
+
+NetState::GetAdapters names melonDS::AdapterData, which exists only with
+direct-mode networking (pcap); every build had that until the web, where
+there are no shared libraries to load pcap from. It, its operator== and
+the formatter for pcap's interface flags go under the same
+#ifdef as their only uses. Same behaviour everywhere else.
+
+---
+diff --git a/src/libretro/config/config.cpp b/src/libretro/config/config.cpp
+index ebdb75c..9348c89 100644
+--- a/src/libretro/config/config.cpp
++++ b/src/libretro/config/config.cpp
+@@ -993,7 +993,7 @@ bool MelonDsDs::RegisterCoreOptions(CoreConfig& config) noexcept {
+     if (!dsiNandPaths.empty()) {
+         ZoneScopedN("MelonDsDs::config::set_core_options::init_dsi_nand_options");
+         // If we found at least one DSi NAND image...
+-        retro_core_option_v2_definition* dsiNandPathOption = find_if(definitions.begin(), definitions.end(), [](const auto& def) {
++        retro_core_option_v2_definition* dsiNandPathOption = &*find_if(definitions.begin(), definitions.end(), [](const auto& def) {
+             return string_is_equal(def.key, MelonDsDs::config::storage::DSI_NAND_PATH);
+         });
+ 
+@@ -1025,10 +1025,10 @@ bool MelonDsDs::RegisterCoreOptions(CoreConfig& config) noexcept {
+     if (!firmware.empty()) {
+         ZoneScopedN("MelonDsDs::config::set_core_options::init_firmware_options");
+         // If we found at least one firmware image...
+-        retro_core_option_v2_definition* firmwarePathOption = find_if(definitions.begin(), definitions.end(), [](const auto& def) {
++        retro_core_option_v2_definition* firmwarePathOption = &*find_if(definitions.begin(), definitions.end(), [](const auto& def) {
+             return string_is_equal(def.key, MelonDsDs::config::system::FIRMWARE_PATH);
+         });
+-        retro_core_option_v2_definition* firmwarePathDsiOption = find_if(definitions.begin(), definitions.end(), [](const auto& def) {
++        retro_core_option_v2_definition* firmwarePathDsiOption = &*find_if(definitions.begin(), definitions.end(), [](const auto& def) {
+             return string_is_equal(def.key, MelonDsDs::config::system::FIRMWARE_DSI_PATH);
+         });
+ 
+@@ -1054,7 +1054,7 @@ bool MelonDsDs::RegisterCoreOptions(CoreConfig& config) noexcept {
+     }
+     if(!macAddresses.empty()) {
+         ZoneScopedN("MelonDsDs::config::set_core_options::init_mac_address_options");
+-        retro_core_option_v2_definition* macAddressOption = find_if(definitions.begin(), definitions.end(), [](const auto& def) {
++        retro_core_option_v2_definition* macAddressOption = &*find_if(definitions.begin(), definitions.end(), [](const auto& def) {
+             return string_is_equal(def.key, MelonDsDs::config::network::MAC_ADDRESS_MODE);
+         });
+         retro_assert(macAddressOption != definitions.end());
+@@ -1083,7 +1083,7 @@ bool MelonDsDs::RegisterCoreOptions(CoreConfig& config) noexcept {
+         ZoneScopedN("MelonDsDs::config::set_core_options::init_adapter_options");
+         // If we successfully initialized PCap and got some adapters...
+         vector<AdapterData> availableAdapters = pcap->GetAdapters();
+-        retro_core_option_v2_definition* wifiAdapterOption = find_if(definitions.begin(), definitions.end(), [](const auto& def) {
++        retro_core_option_v2_definition* wifiAdapterOption = &*find_if(definitions.begin(), definitions.end(), [](const auto& def) {
+             return string_is_equal(def.key, MelonDsDs::config::network::DIRECT_NETWORK_INTERFACE);
+         });
+         retro_assert(wifiAdapterOption != definitions.end());
+diff --git a/src/libretro/config/parse.hpp b/src/libretro/config/parse.hpp
+index 0b0822b..260b689 100644
+--- a/src/libretro/config/parse.hpp
++++ b/src/libretro/config/parse.hpp
+@@ -56,7 +56,7 @@ namespace MelonDsDs {
+         if (value.empty()) return std::nullopt;
+ 
+         T parsed_number = 0;
+-        std::from_chars_result result = std::from_chars(value.begin(), value.end(), parsed_number);
++        std::from_chars_result result = std::from_chars(value.data(), value.data() + value.size(), parsed_number);
+ 
+         if (result.ec != std::errc()) return std::nullopt;
+         for (T t: list) {
+diff --git a/src/libretro/core/core.cpp b/src/libretro/core/core.cpp
+index 79025fa..7092a0a 100644
+--- a/src/libretro/core/core.cpp
++++ b/src/libretro/core/core.cpp
+@@ -1289,7 +1289,7 @@ void MelonDsDs::CoreState::CheatSet(unsigned index, bool enabled, std::string_vi
+ 
+     // NDS cheats are sequence of unsigned 32-bit integers, each of which is hex-encoded
+     auto end = std::cregex_iterator();
+-    for (auto i = std::cregex_iterator(code.cbegin(), code.cend(), _tokenSyntax); i != end; ++i) {
++    for (auto i = std::cregex_iterator(code.data(), code.data() + code.size(), _tokenSyntax); i != end; ++i) {
+         const std::csub_match& match = (*i)[0];
+         retro_assert(match.matched);
+         uint32_t token = 0;
+diff --git a/src/libretro/format.cpp b/src/libretro/format.cpp
+index 78ab324..fbd9f20 100644
+--- a/src/libretro/format.cpp
++++ b/src/libretro/format.cpp
+@@ -81,6 +81,7 @@ auto fmt::formatter<MelonDsDs::FormattedGLEnum>::format(MelonDsDs::FormattedGLEn
+ }
+ #endif
+ 
++#ifdef HAVE_NETWORKING_DIRECT_MODE
+ auto fmt::formatter<MelonDsDs::FormattedPCapFlags>::format(MelonDsDs::FormattedPCapFlags e, format_context& ctx) const -> decltype(ctx.out()) {
+     auto flags = static_cast<uint32_t>(e);
+ 
+@@ -118,6 +119,7 @@ auto fmt::formatter<MelonDsDs::FormattedPCapFlags>::format(MelonDsDs::FormattedP
+ 
+     return formatter<decltype(flagNames)>::format(flagNames, ctx);
+ }
++#endif
+ 
+ auto fmt::formatter<MelonDsDs::BiosType>::format(MelonDsDs::BiosType c, format_context& ctx) const -> decltype(ctx.out()) {
+     string_view name = "unknown";
+diff --git a/src/libretro/net/net.cpp b/src/libretro/net/net.cpp
+index 0bc67e8..2d2a8f3 100644
+--- a/src/libretro/net/net.cpp
++++ b/src/libretro/net/net.cpp
+@@ -125,20 +125,21 @@ int MelonDsDs::NetState::RecvPacket(u8* data) noexcept
+     return _net.RecvPacket(data, 0);
+ }
+ 
++#ifdef HAVE_NETWORKING_DIRECT_MODE
+ vector<melonDS::AdapterData> MelonDsDs::NetState::GetAdapters() const noexcept
+ {
+     ZoneScopedN(TracyFunction);
+ 
+-#ifdef HAVE_NETWORKING_DIRECT_MODE
+     if (_pcap)
+     {
+         return _pcap->GetAdapters();
+     }
+-#endif
+ 
+     return {};
+ }
++#endif
+ 
++#ifdef HAVE_NETWORKING_DIRECT_MODE
+ bool operator==(const melonDS::AdapterData& lhs, const melonDS::AdapterData& rhs)
+ {
+     return
+@@ -150,6 +151,7 @@ bool operator==(const melonDS::AdapterData& lhs, const melonDS::AdapterData& rhs
+         strncmp(lhs.DeviceName, rhs.DeviceName, sizeof(lhs.DeviceName)) == 0
+     ;
+ }
++#endif
+ 
+ void MelonDsDs::NetState::Apply(const CoreConfig& config) noexcept
+ {
+diff --git a/src/libretro/net/net.hpp b/src/libretro/net/net.hpp
+index e61880e..754afb4 100644
+--- a/src/libretro/net/net.hpp
++++ b/src/libretro/net/net.hpp
+@@ -48,7 +48,9 @@ namespace MelonDsDs
+ 
+         int SendPacket(std::span<std::byte> data) noexcept;
+         int RecvPacket(melonDS::u8* data) noexcept;
++#ifdef HAVE_NETWORKING_DIRECT_MODE
+         [[nodiscard]] std::vector<melonDS::AdapterData> GetAdapters() const noexcept;
++#endif
+         void Apply(const CoreConfig& config) noexcept;
+         [[nodiscard]] NetworkMode GetNetworkMode() const noexcept;
+     private:
+-- 
+2.43.0
