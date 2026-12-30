@@ -46,3 +46,12 @@ libretro_make_web() {
         CC="$CC" CXX="$CXX" AR="$AR" LD="$AR rcs" LINKOUT= LDFLAGS= LIBS= -j"$JOBS" "$@"
     cp "${file}_libretro_emscripten.bc" "$OUT"
 }
+
+# web_add_retro_sleep: puts scripts/web/retro_sleep.c (a weak retro_sleep)
+# into "$OUT", the web archive. libretro-common's retro_timers.h only
+# declares it on Emscripten, for the frontend to define, and piccolo
+# doesn't; the cores that call it need this.
+web_add_retro_sleep() {
+    $CC $CFLAGS -O2 -c "$REPO_ROOT/scripts/web/retro_sleep.c" -o retro_sleep_web.o
+    $AR q "$OUT" retro_sleep_web.o
+}
