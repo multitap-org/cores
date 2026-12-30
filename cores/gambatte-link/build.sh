@@ -6,7 +6,8 @@
 set -eu
 . "$REPO_ROOT/scripts/libretro-make.sh"
 if [ "$PLATFORM" = web ]; then
-    libretro_make_web gambatte
+    # Its emscripten platform leaves the link drivers out: asked for here.
+    libretro_make_web gambatte Makefile HAVE_NETWORK=1
     exit 0
 fi
 libretro_make gambatte
