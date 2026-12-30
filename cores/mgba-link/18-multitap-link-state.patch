@@ -1,0 +1,608 @@
+# The link in savestates. A state was the machine alone (01-05 keep mGBA's own
+# serial port exact), and the port's ticks, what the peers said, the messages
+# still to land and the transfer under way stayed those of the moment it was
+# loaded at: no going back in the middle of a transfer (Multitap's linked
+# rollback). While a cable is attached a state now ends with the driver's part
+# (link_state.h: the bus's port with the GBA's or the Game Boy's driver, or
+# the direct link; little-endian, the same on every machine) and both
+# pictures. Old states load as before, and these load with no cable.
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index 401a169..148bb30 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -28,6 +28,7 @@
+ 
+ #include "libretro_core_options.h"
+ #include "link_direct_gb.h"
++#include "link_state.h"
+ #include "link_gb.h"
+ #include "link_gba.h"
+ #include "link_port.h"
+@@ -1181,6 +1182,84 @@ void retro_unload_game(void) {
+ 	savedata = 0;
+ }
+ 
++/* While a cable is attached a state ends with a block of what a frame edge
++ * leaves outside the machine: the link driver's part (link_state.h) and both
++ * pictures, since a fixed span ends most frames in the middle of one. It is
++ * the state's last LINK_STATE_SIZE bytes: "MLNK", the driver (a state of the
++ * bus doesn't load into the direct link), the part, the picture shown, the
++ * one being drawn. A state without it still loads, as before. */
++#define LINK_STATE_MAGIC 0x4B4E4C4D
++#define LINK_STATE_DRIVER_SIZE 2560
++#define LINK_STATE_HEADER_SIZE 8
++#define LINK_STATE_SIZE (LINK_STATE_HEADER_SIZE + LINK_STATE_DRIVER_SIZE + 2 * VIDEO_BUFF_SIZE)
++
++enum {
++	LINK_STATE_GBA = 1,
++	LINK_STATE_GB = 2,
++	LINK_STATE_GB_DIRECT = 3,
++};
++
++static uint32_t _linkStateKind(void) {
++	if (directAttached) {
++		return LINK_STATE_GB_DIRECT;
++	}
++	return core->platform(core) == mPLATFORM_GBA ? LINK_STATE_GBA : LINK_STATE_GB;
++}
++
++static void _linkStateDriver(struct LinkState* state) {
++	if (directAttached) {
++		GBDirectSIOState(&directGb, state);
++		return;
++	}
++	LinkPortState(&linkPort, state);
++#ifdef M_CORE_GBA
++	if (core->platform(core) == mPLATFORM_GBA) {
++		GBALinkSIOState(&linkGba, state);
++	}
++#endif
++#ifdef M_CORE_GB
++	if (core->platform(core) == mPLATFORM_GB) {
++		GBLinkSIOState(&linkGb, state);
++	}
++#endif
++}
++
++static void _linkStateSave(uint8_t* out) {
++	struct LinkState state = { .out = out };
++	uint32_t magic = LINK_STATE_MAGIC;
++	uint32_t kind = _linkStateKind();
++	memset(out, 0, LINK_STATE_HEADER_SIZE + LINK_STATE_DRIVER_SIZE);
++	LinkStateU32(&state, &magic);
++	LinkStateU32(&state, &kind);
++	_linkStateDriver(&state);
++	out += LINK_STATE_HEADER_SIZE + LINK_STATE_DRIVER_SIZE;
++	memcpy(out, linkVideo, VIDEO_BUFF_SIZE);
++	memcpy(out + VIDEO_BUFF_SIZE, outputBuffer, VIDEO_BUFF_SIZE);
++}
++
++static bool _linkStateIs(const uint8_t* in, size_t size, uint32_t* kind) {
++	struct LinkState state = { .in = in };
++	uint32_t magic = 0;
++	if (size < LINK_STATE_SIZE) {
++		return false;
++	}
++	state.in += size - LINK_STATE_SIZE;
++	LinkStateU32(&state, &magic);
++	LinkStateU32(&state, kind);
++	return magic == LINK_STATE_MAGIC;
++}
++
++static void _linkStateLoad(const uint8_t* in) {
++	struct LinkState state = { .in = in, .at = LINK_STATE_HEADER_SIZE };
++	_linkStateDriver(&state);
++	if (!directAttached) {
++		LinkPortStateLoaded(&linkPort);
++	}
++	in += LINK_STATE_HEADER_SIZE + LINK_STATE_DRIVER_SIZE;
++	memcpy(linkVideo, in, VIDEO_BUFF_SIZE);
++	memcpy(outputBuffer, in + VIDEO_BUFF_SIZE, VIDEO_BUFF_SIZE);
++}
++
+ size_t retro_serialize_size(void) {
+ 	if (deferredSetup) {
+ 		_doDeferredSetup();
+@@ -1189,7 +1268,7 @@ size_t retro_serialize_size(void) {
+ 	mCoreSaveStateNamed(core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+ 	size_t size = vfm->size(vfm);
+ 	vfm->close(vfm);
+-	return size;
++	return linkAttached ? size + LINK_STATE_SIZE : size;
+ }
+ 
+ bool retro_serialize(void* data, size_t size) {
+@@ -1198,6 +1277,15 @@ bool retro_serialize(void* data, size_t size) {
+ 	}
+ 	struct VFile* vfm = VFileMemChunk(NULL, 0);
+ 	mCoreSaveStateNamed(core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
++	if (linkAttached) {
++		if (size < LINK_STATE_SIZE || (ssize_t) (size - LINK_STATE_SIZE) < vfm->size(vfm)) {
++			vfm->close(vfm);
++			return false;
++		}
++		size -= LINK_STATE_SIZE;
++		_linkStateSave((uint8_t*) data + size);
++		memset((uint8_t*) data + vfm->size(vfm), 0, size - (size_t) vfm->size(vfm));
++	}
+ 	if ((ssize_t) size > vfm->size(vfm)) {
+ 		size = vfm->size(vfm);
+ 	} else if ((ssize_t) size < vfm->size(vfm)) {
+@@ -1214,10 +1302,21 @@ bool retro_unserialize(const void* data, size_t size) {
+ 	if (deferredSetup) {
+ 		_doDeferredSetup();
+ 	}
++	uint32_t linkKind = 0;
++	const uint8_t* linkState = NULL;
++	if (_linkStateIs(data, size, &linkKind)) {
++		/* With no cable, or another link mode, the machine's part alone. */
++		size -= LINK_STATE_SIZE;
++		if (linkAttached && linkKind == _linkStateKind()) {
++			linkState = (const uint8_t*) data + size;
++		}
++	}
+ 	struct VFile* vfm = VFileFromConstMemory(data, size);
+ 	bool success = mCoreLoadStateNamed(core, vfm, SAVESTATE_RTC);
+ 	vfm->close(vfm);
+-	if (directAttached) {
++	if (success && linkState) {
++		_linkStateLoad(linkState);
++	} else if (directAttached) {
+ 		GBDirectSIOReanchor(&directGb);
+ 	} else if (linkAttached) {
+ 		LinkPortReanchor(&linkPort);
+@@ -1313,6 +1412,21 @@ void* retro_get_memory_data(unsigned id) {
+ 	switch (id) {
+ 	case RETRO_MEMORY_SAVE_RAM:
+ 		return savedata;
++	case RETRO_MEMORY_SYSTEM_RAM:
++		/* The console's work RAM: what netplay compares between devices. */
++		switch (core->platform(core)) {
++#ifdef M_CORE_GBA
++		case mPLATFORM_GBA:
++			return ((struct GBA*) core->board)->memory.wram;
++#endif
++#ifdef M_CORE_GB
++		case mPLATFORM_GB:
++			return ((struct GB*) core->board)->memory.wram;
++#endif
++		default:
++			break;
++		}
++		break;
+ 	case RETRO_MEMORY_RTC:
+ 		switch (core->platform(core)) {
+ #ifdef M_CORE_GB
+@@ -1336,6 +1450,20 @@ void* retro_get_memory_data(unsigned id) {
+ 
+ size_t retro_get_memory_size(unsigned id) {
+ 	switch (id) {
++	case RETRO_MEMORY_SYSTEM_RAM:
++		switch (core->platform(core)) {
++#ifdef M_CORE_GBA
++		case mPLATFORM_GBA:
++			return GBA_SIZE_EWRAM;
++#endif
++#ifdef M_CORE_GB
++		case mPLATFORM_GB:
++			return GB_SIZE_WORKING_RAM;
++#endif
++		default:
++			break;
++		}
++		break;
+ 	case RETRO_MEMORY_SAVE_RAM:
+ 		switch (core->platform(core)) {
+ #ifdef M_CORE_GBA
+diff --git a/src/platform/libretro/link_direct_gb.c b/src/platform/libretro/link_direct_gb.c
+index 07e5eb2..bc80e1d 100644
+--- a/src/platform/libretro/link_direct_gb.c
++++ b/src/platform/libretro/link_direct_gb.c
+@@ -4,6 +4,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ #include "link_direct_gb.h"
++#include "link_gb.h"
++#include "link_state.h"
+ 
+ #include <mgba/core/core.h>
+ #include <mgba/internal/gb/gb.h>
+@@ -304,6 +306,50 @@ void GBDirectSIOReanchor(struct GBDirectSIO* sio) {
+ 	sio->haveRaw = false;
+ }
+ 
++void GBDirectSIOState(struct GBDirectSIO* sio, struct LinkState* state) {
++	unsigned i;
++	unsigned j;
++	GBLinkShifterState(sio->d.p, state);
++	LinkStateU64(state, &sio->now);
++	LinkStateS32(state, &sio->lastRaw);
++	LinkStateBool(state, &sio->haveRaw);
++	LinkStateU64(state, &sio->frameStart);
++	LinkStateBool(state, &sio->hadPeer);
++	LinkStateU8(state, &sio->peerSb);
++	LinkStateBool(state, &sio->peerArmed);
++	LinkStateBool(state, &sio->peerOff);
++	LinkStateU8(state, &sio->lastSb);
++	LinkStateU8(state, &sio->lastFlags);
++	LinkStateBool(state, &sio->published);
++	LinkStateBool(state, &sio->fastSeen);
++	LinkStateBool(state, &sio->clockSeen);
++	LinkStateU64(state, &sio->lastClock);
++	LinkStateU32(state, &sio->transferNumber);
++	LinkStateBool(state, &sio->numberSynced);
++	LinkStateCount(state, &sio->pendingCount, GB_DIRECT_MAX_PENDING);
++	for (i = 0; i < GB_DIRECT_MAX_PENDING; ++i) {
++		struct GBDirectMessage* message = &sio->pending[i];
++		if (state->out && i >= sio->pendingCount) {
++			/* All of them, so that the part is as long whatever waits. */
++			memset(message, 0, sizeof(*message));
++		}
++		LinkStateU64(state, &message->tick);
++		for (j = 0; j < sizeof(message->data); ++j) {
++			LinkStateU8(state, &message->data[j]);
++		}
++	}
++}
++
++/* The session's frames jumped (a state of another moment was loaded, or the
++ * session started over): what is stamped in its ticks moves along. */
++static void _moveTicks(struct GBDirectSIO* sio, uint64_t from, uint64_t to) {
++	unsigned i;
++	for (i = 0; i < sio->pendingCount; ++i) {
++		sio->pending[i].tick += to - from;
++	}
++	sio->lastClock += to - from;
++}
++
+ /* A peer plugged in or out: what was known of the old one goes. */
+ static void _peerChanged(struct GBDirectSIO* sio, bool peer) {
+ 	sio->hadPeer = peer;
+@@ -319,6 +365,7 @@ static void _peerChanged(struct GBDirectSIO* sio, bool peer) {
+ 
+ void GBDirectSIORunFrame(struct GBDirectSIO* sio, struct mCore* core) {
+ 	struct GB* gb = _gb(sio);
++	uint64_t frameStart;
+ 	uint64_t frameEnd;
+ 	uint64_t carry;
+ 	bool peer = sio->ext.peer(sio->ext.link);
+@@ -332,7 +379,9 @@ void GBDirectSIORunFrame(struct GBDirectSIO* sio, struct mCore* core) {
+ 	if (carry >= sio->span) {
+ 		carry = 0;
+ 	}
+-	sio->frameStart = sio->ext.frame(sio->ext.link) * sio->span;
++	frameStart = sio->ext.frame(sio->ext.link) * sio->span;
++	_moveTicks(sio, sio->frameStart, frameStart);
++	sio->frameStart = frameStart;
+ 	sio->now = sio->frameStart + carry;
+ 	frameEnd = sio->frameStart + sio->span;
+ 	sio->inFrame = true;
+diff --git a/src/platform/libretro/link_direct_gb.h b/src/platform/libretro/link_direct_gb.h
+index 41945ec..bf9e1b2 100644
+--- a/src/platform/libretro/link_direct_gb.h
++++ b/src/platform/libretro/link_direct_gb.h
+@@ -89,6 +89,9 @@ bool GBDirectSIOAttach(struct GBDirectSIO* sio, retro_environment_t environCb, s
+                        uint64_t span, bool cgb);
+ void GBDirectSIORunFrame(struct GBDirectSIO* sio, struct mCore* core);
+ void GBDirectSIOReanchor(struct GBDirectSIO* sio);
++/* The driver's part of a savestate (link_state.h). */
++struct LinkState;
++void GBDirectSIOState(struct GBDirectSIO* sio, struct LinkState* state);
+ 
+ CXX_GUARD_END
+ 
+diff --git a/src/platform/libretro/link_gb.c b/src/platform/libretro/link_gb.c
+index afd2c22..d95b073 100644
+--- a/src/platform/libretro/link_gb.c
++++ b/src/platform/libretro/link_gb.c
+@@ -4,6 +4,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ #include "link_gb.h"
++#include "link_state.h"
+ 
+ #include <mgba/internal/gb/gb.h>
+ #include <mgba/internal/gb/io.h>
+@@ -283,6 +284,47 @@ void GBLinkSIOCreate(struct GBLinkSIO* sio, struct LinkPort* port, bool cgb) {
+ 	_forgetPeer(sio);
+ }
+ 
++void GBLinkShifterState(struct GBSIO* gbSio, struct LinkState* state) {
++	struct mTiming* timing = &gbSio->p->timing;
++	bool scheduled = mTimingIsScheduled(timing, &gbSio->event);
++	int32_t in = scheduled ? (int32_t) (gbSio->event.when - (uint32_t) mTimingCurrentTime(timing)) : 0;
++	uint32_t period = (uint32_t) gbSio->period;
++	unsigned remaining = (unsigned) gbSio->remainingBits;
++	LinkStateU8(state, &gbSio->pendingSB);
++	LinkStateU32(state, &period);
++	LinkStateCount(state, &remaining, 8);
++	LinkStateBool(state, &scheduled);
++	LinkStateS32(state, &in);
++	if (state->out) {
++		return;
++	}
++	gbSio->period = (int32_t) period;
++	gbSio->remainingBits = (int) remaining;
++	mTimingDeschedule(timing, &gbSio->event);
++	if (scheduled) {
++		mTimingSchedule(timing, &gbSio->event, in);
++	}
++}
++
++void GBLinkSIOState(struct GBLinkSIO* sio, struct LinkState* state) {
++	GBLinkShifterState(sio->d.p, state);
++	LinkStateU8(state, &sio->peerSb);
++	LinkStateBool(state, &sio->peerArmed);
++	LinkStateBool(state, &sio->peerOff);
++	LinkStateU8(state, &sio->lastSb);
++	LinkStateU8(state, &sio->lastFlags);
++	LinkStateBool(state, &sio->published);
++	LinkStateU64(state, &sio->lastClock);
++	LinkStateBool(state, &sio->clockSeen);
++	LinkStateBool(state, &sio->fastSeen);
++	LinkStateBool(state, &sio->clockReady);
++	LinkStateBool(state, &sio->clockFast);
++	LinkStateU64(state, &sio->clockAt);
++	LinkStateU8(state, &sio->clockSb);
++	LinkStateU32(state, &sio->transferNumber);
++	LinkStateBool(state, &sio->numberSynced);
++}
++
+ void GBLinkSIOProtocol(struct GBLinkSIO* sio, struct LinkPortProtocol* protocol) {
+ 	protocol->context = sio;
+ 	protocol->horizon = _horizon;
+diff --git a/src/platform/libretro/link_gb.h b/src/platform/libretro/link_gb.h
+index 587ba6d..05d03e0 100644
+--- a/src/platform/libretro/link_gb.h
++++ b/src/platform/libretro/link_gb.h
+@@ -74,6 +74,12 @@ struct GBLinkSIO {
+ };
+ 
+ void GBLinkSIOCreate(struct GBLinkSIO* sio, struct LinkPort* port, bool cgb);
++/* The driver's part of a savestate (link_state.h). */
++struct LinkState;
++void GBLinkSIOState(struct GBLinkSIO* sio, struct LinkState* state);
++/* The Game Boy's own shift register, which its state leaves out: the bits
++ * still to come of a transfer under way. The direct link saves it too. */
++void GBLinkShifterState(struct GBSIO* gbSio, struct LinkState* state);
+ void GBLinkSIOProtocol(struct GBLinkSIO* sio, struct LinkPortProtocol* protocol);
+ 
+ CXX_GUARD_END
+diff --git a/src/platform/libretro/link_gba.c b/src/platform/libretro/link_gba.c
+index 22d43b5..ebf83ed 100644
+--- a/src/platform/libretro/link_gba.c
++++ b/src/platform/libretro/link_gba.c
+@@ -4,6 +4,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ #include "link_gba.h"
++#include "link_state.h"
+ 
+ #include <mgba/internal/gba/gba.h>
+ #include <mgba/internal/gba/io.h>
+@@ -672,6 +673,51 @@ static uint32_t _finishNormal32(struct GBASIODriver* driver) {
+ 	return data;
+ }
+ 
++static void _modeState(struct LinkState* state, enum GBASIOMode* mode) {
++	uint32_t value = (uint32_t) *mode;
++	LinkStateU32(state, &value);
++	*mode = (enum GBASIOMode) value;
++}
++
++void GBALinkSIOState(struct GBALinkSIO* sio, struct LinkState* state) {
++	unsigned i;
++	unsigned selfId = (unsigned) sio->selfId;
++	uint32_t clocker = (uint32_t) sio->clocker;
++	/* mGBA's state writes RCNT back through the driver, which leaves its four
++	 * lines as they were on this machine. */
++	uint32_t rcnt = sio->d.p->rcnt;
++	LinkStateU32(state, &rcnt);
++	sio->d.p->rcnt = (uint16_t) rcnt;
++	_modeState(state, &sio->mode);
++	LinkStateCount(state, &selfId, MAX_GBAS - 1);
++	sio->selfId = (int) selfId;
++	LinkStateCount(state, &sio->peers, MAX_GBAS);
++	LinkStateU8(state, &sio->lines);
++	LinkStateBool(state, &sio->announceMode);
++	LinkStateBool(state, &sio->announceLines);
++	LinkStateU32(state, &sio->generation);
++	LinkStateU32(state, &sio->peerModesSeen);
++	LinkStateU32(state, &sio->peerLinesSeen);
++	LinkStateBool(state, &sio->transferActive);
++	LinkStateBool(state, &sio->armedSent);
++	LinkStateU32(state, &sio->armedWord);
++	LinkStateU64(state, &sio->finishTick);
++	LinkStateU32(state, &sio->transferNumber);
++	LinkStateBool(state, &sio->numberSynced);
++	LinkStateU32(state, &clocker);
++	sio->clocker = (int) (int32_t) clocker;
++	LinkStateBool(state, &sio->verdict);
++	LinkStateU32(state, &sio->mask);
++	LinkStateU32(state, &sio->wordsSeen);
++	LinkStateU32(state, &sio->candidatesSeen);
++	for (i = 0; i < MAX_GBAS; ++i) {
++		_modeState(state, &sio->peerModes[i]);
++		LinkStateU8(state, &sio->peerLines[i]);
++		LinkStateU32(state, &sio->words[i]);
++		LinkStateU32(state, &sio->candidates[i]);
++	}
++}
++
+ void GBALinkSIOStateLoaded(struct GBALinkSIO* sio, enum GBASIOMode mode) {
+ 	/* The mode the state left: unchanged, a rewind or run-ahead load keeps
+ 	 * the transfer as it was; changed, as if the game had just set it (the
+diff --git a/src/platform/libretro/link_gba.h b/src/platform/libretro/link_gba.h
+index 7576b38..a05e02b 100644
+--- a/src/platform/libretro/link_gba.h
++++ b/src/platform/libretro/link_gba.h
+@@ -95,6 +95,9 @@ struct GBALinkSIO {
+ void GBALinkSIOCreate(struct GBALinkSIO* sio, struct LinkPort* port);
+ /* The LinkPortProtocol hooks this driver gives the port. */
+ void GBALinkSIOProtocol(struct GBALinkSIO* sio, struct LinkPortProtocol* protocol);
++/* The driver's part of a savestate (link_state.h). */
++struct LinkState;
++void GBALinkSIOState(struct GBALinkSIO* sio, struct LinkState* state);
+ /* A savestate was loaded: GBAIODeserialize restores the SIO mode without
+  * telling the driver (01's lockstep fix), so the driver takes it from the
+  * machine here. */
+diff --git a/src/platform/libretro/link_port.c b/src/platform/libretro/link_port.c
+index a7e9bc1..8f2dc33 100644
+--- a/src/platform/libretro/link_port.c
++++ b/src/platform/libretro/link_port.c
+@@ -4,6 +4,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ #include "link_port.h"
++#include "link_state.h"
+ 
+ #include <mgba/core/core.h>
+ #include <mgba/core/log.h>
+@@ -248,6 +249,52 @@ void LinkPortDetach(struct LinkPort* port) {
+ 	port->count = 0;
+ }
+ 
++void LinkPortState(struct LinkPort* port, struct LinkState* state) {
++	unsigned i;
++	unsigned j;
++	uint32_t index = (uint32_t) port->index;
++	LinkStateU64(state, &port->now);
++	LinkStateS32(state, &port->lastRaw);
++	LinkStateBool(state, &port->haveRaw);
++	LinkStateU64(state, &port->frameStart);
++	LinkStateU64(state, &port->promise);
++	LinkStateU32(state, &index);
++	port->index = (int) (int32_t) index;
++	LinkStateU32(state, &port->count);
++	LinkStateBool(state, &port->released);
++	LinkStateCount(state, &port->pendingCount, LINK_PORT_MAX_PENDING);
++	for (i = 0; i < LINK_PORT_MAX_PENDING; ++i) {
++		struct LinkPortMessage* message = &port->pending[i];
++		unsigned len = (unsigned) message->len;
++		if (state->out && i >= port->pendingCount) {
++			/* All of them, so that the part is as long whatever waits. */
++			memset(message, 0, sizeof(*message));
++			len = 0;
++		}
++		LinkStateU64(state, &message->tick);
++		LinkStateU32(state, &message->from);
++		LinkStateCount(state, &len, LINK_PORT_MAX_MESSAGE);
++		message->len = len;
++		for (j = 0; j < LINK_PORT_MAX_MESSAGE; ++j) {
++			LinkStateU8(state, &message->data[j]);
++		}
++	}
++}
++
++void LinkPortStateLoaded(struct LinkPort* port) {
++	int index = port->index;
++	unsigned count = port->count;
++	unsigned peers = 0;
++	/* Every frame starts by asking for a grant. */
++	port->grant = RETRO_LINK_UNBOUNDED;
++	port->index = port->iface->peers(port->handle, &peers);
++	port->count = port->index >= 0 ? peers : 0;
++	if (port->index != index || port->count != count) {
++		port->pendingCount = 0;
++		port->protocol.membership(port->protocol.context);
++	}
++}
++
+ void LinkPortRunFrame(struct LinkPort* port, struct mCore* core) {
+ 	uint64_t frameEnd = port->frameStart + port->span;
+ 	port->inRun = true;
+diff --git a/src/platform/libretro/link_port.h b/src/platform/libretro/link_port.h
+index 18a0620..fd1cfb8 100644
+--- a/src/platform/libretro/link_port.h
++++ b/src/platform/libretro/link_port.h
+@@ -117,6 +117,14 @@ void LinkPortDetach(struct LinkPort* port);
+ /* After a reset or a loaded state: mGBA's counter jumped, the tick doesn't. */
+ void LinkPortReanchor(struct LinkPort* port);
+ 
++/* The port's part of a savestate (link_state.h), between two retro_runs.
++ * After a load the ticks are the state's; the membership is the bus's as it
++ * stands then, and the protocol hears of it only if it isn't the one the
++ * state was saved on: call it after the protocol's own part is loaded. */
++struct LinkState;
++void LinkPortState(struct LinkPort* port, struct LinkState* state);
++void LinkPortStateLoaded(struct LinkPort* port);
++
+ /* retro_run: one span, with the frame-start advance, the advances at every
+  * grant and the frame-end publish. runLoop is the core's. */
+ void LinkPortRunFrame(struct LinkPort* port, struct mCore* core);
+diff --git a/src/platform/libretro/link_state.h b/src/platform/libretro/link_state.h
+new file mode 100644
+index 0000000..ae468a1
+--- /dev/null
++++ b/src/platform/libretro/link_state.h
+@@ -0,0 +1,70 @@
++/* Copyright (c) 2026 Multitap
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++#ifndef LINK_STATE_H
++#define LINK_STATE_H
++
++/* The link drivers' part of a savestate. mGBA's own state is the machine's; a
++ * driver keeps the ticks, what it heard from the peers and what is still to
++ * land, and a state loaded in the middle of a transfer needs them (rollback,
++ * a linked session's state).
++ *
++ * One list of fields per driver for both ways: each call copies its field to
++ * the bytes when saving and from them when loading, little-endian, the same
++ * on every machine. */
++
++#include <mgba-util/common.h>
++
++CXX_GUARD_START
++
++struct LinkState {
++	uint8_t* out; /* saving, else NULL */
++	const uint8_t* in;
++	size_t at;
++};
++
++static inline uint64_t LinkStateBytes(struct LinkState* state, uint64_t value, unsigned size) {
++	uint64_t read = 0;
++	unsigned i;
++	for (i = 0; i < size; ++i) {
++		if (state->out) {
++			state->out[state->at] = (uint8_t) (value >> (8 * i));
++		} else {
++			read |= (uint64_t) state->in[state->at] << (8 * i);
++		}
++		++state->at;
++	}
++	return state->out ? value : read;
++}
++
++static inline void LinkStateU64(struct LinkState* state, uint64_t* value) {
++	*value = LinkStateBytes(state, *value, 8);
++}
++
++static inline void LinkStateU32(struct LinkState* state, uint32_t* value) {
++	*value = (uint32_t) LinkStateBytes(state, *value, 4);
++}
++
++static inline void LinkStateS32(struct LinkState* state, int32_t* value) {
++	*value = (int32_t) (uint32_t) LinkStateBytes(state, (uint32_t) *value, 4);
++}
++
++static inline void LinkStateU8(struct LinkState* state, uint8_t* value) {
++	*value = (uint8_t) LinkStateBytes(state, *value, 1);
++}
++
++static inline void LinkStateBool(struct LinkState* state, bool* value) {
++	*value = LinkStateBytes(state, *value ? 1 : 0, 1) != 0;
++}
++
++/* A count or an index: a bad state can't take it past max. */
++static inline void LinkStateCount(struct LinkState* state, unsigned* value, unsigned max) {
++	uint64_t read = LinkStateBytes(state, *value, 4);
++	*value = read > max ? max : (unsigned) read;
++}
++
++CXX_GUARD_END
++
++#endif

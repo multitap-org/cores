@@ -1,0 +1,286 @@
+# The link in savestates. A state is the Game Boy alone, and the port's ticks,
+# what the peer said and the transfer under way stayed those of the moment it
+# was loaded at: no going back in the middle of a transfer (Multitap's linked
+# rollback), and a session's ticks no longer agreed with the bus's. While the
+# port is attached a state now ends with the driver's record (little-endian,
+# the same on every machine) and both pictures, as Gambatte Link's does. Old
+# states load, and these load with no port attached.
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 261720a..f74e817 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -1729,9 +1729,67 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info *info,
+     return true;
+ }
+ 
++/* While the port is attached a state ends with a block of what a frame edge
++   leaves outside the Game Boy: the link driver's record, and both pictures,
++   since a fixed span ends most frames in the middle of one. It follows the
++   Game Boy's own state, so that a state with it loads with no port attached
++   and one without it loads with one: "SBLK", then the pad, the record, the
++   picture shown and the one being drawn.
++   The pad: SameBoy bounces a button that isn't as it was a frame before, and
++   keeps what it was outside its state, so a frame played again would bounce
++   others. */
++#define LINK_STATE_MAGIC "SBLK"
++#define LINK_STATE_PICTURE (160 * 144 * sizeof(uint32_t))
++#define LINK_STATE_PAD 4
++#define LINK_STATE_SIZE (4 + LINK_STATE_PAD + LINK_SIO_STATE_SIZE + 2 * LINK_STATE_PICTURE)
++
++static void link_state_save(uint8_t *out)
++{
++    const GB_gameboy_t *gb = &gameboy[0];
++    memcpy(out, LINK_STATE_MAGIC, 4);
++    out += 4;
++    memset(out, 0, LINK_STATE_PAD);
++    for (unsigned key = 0; key < GB_KEY_MAX; key++) {
++        out[0] |= gb->keys[0][key] ? 1 << key : 0;
++    }
++    out[1] = gb->joypad_is_stable;
++    out[2] = gb->joyp_accessed;
++    out[3] = gb->inputs_changed;
++    out += LINK_STATE_PAD;
++    link_sio_save_state(out);
++    out += LINK_SIO_STATE_SIZE;
++    memcpy(out, link_shown_buf, LINK_STATE_PICTURE);
++    memcpy(out + LINK_STATE_PICTURE, frame_buf, LINK_STATE_PICTURE);
++}
++
++static void link_state_load(const uint8_t *in, size_t size)
++{
++    if (size < LINK_STATE_SIZE || memcmp(in, LINK_STATE_MAGIC, 4) != 0) {
++        link_sio_state_missing();
++        return;
++    }
++    GB_gameboy_t *gb = &gameboy[0];
++    in += 4;
++    for (unsigned key = 0; key < GB_KEY_MAX; key++) {
++        gb->keys[0][key] = (in[0] >> key) & 1;
++    }
++    gb->joypad_is_stable = in[1] != 0;
++    gb->joyp_accessed = in[2] != 0;
++    gb->inputs_changed = in[3] != 0;
++    in += LINK_STATE_PAD;
++    link_sio_load_state(in);
++    in += LINK_SIO_STATE_SIZE;
++    memcpy(link_shown_buf, in, LINK_STATE_PICTURE);
++    memcpy(frame_buf, in + LINK_STATE_PICTURE, LINK_STATE_PICTURE);
++}
++
+ size_t retro_serialize_size(void)
+ {
+     static size_t maximum_save_size = 0;
++    if (maximum_save_size && link_sio_attached()) {
++        /* One Game Boy, then its link. */
++        return maximum_save_size + LINK_STATE_SIZE;
++    }
+     if (maximum_save_size) {
+         return maximum_save_size * 2;
+     }
+@@ -1750,6 +1808,9 @@ size_t retro_serialize_size(void)
+     maximum_save_size = MAX(maximum_save_size, GB_get_save_state_size(&temp));
+     GB_free(&temp);
+ 
++    if (link_sio_attached()) {
++        return maximum_save_size + LINK_STATE_SIZE;
++    }
+     return maximum_save_size * 2;
+ }
+ 
+@@ -1773,6 +1834,14 @@ bool retro_serialize(void *data, size_t size)
+         size -= state_size;
+     }
+ 
++    if (link_sio_attached()) {
++        if (size < LINK_STATE_SIZE) {
++            return false;
++        }
++        link_state_save((uint8_t *)data + offset);
++        memset((uint8_t *)data + offset + LINK_STATE_SIZE, 0, size - LINK_STATE_SIZE);
++    }
++
+     return true;
+ }
+ 
+@@ -1792,6 +1861,10 @@ bool retro_unserialize(const void *data, size_t size)
+         data = ((uint8_t *)data) + state_size;
+     }
+ 
++    if (link_sio_attached()) {
++        link_state_load((const uint8_t *)data, size);
++    }
++
+     return true;
+ 
+ }
+diff --git a/libretro/link_sio.c b/libretro/link_sio.c
+index 5eba04e..24ac77a 100644
+--- a/libretro/link_sio.c
++++ b/libretro/link_sio.c
+@@ -510,6 +510,146 @@ void link_sio_reset(void)
+     link.published = false;
+ }
+ 
++/* One list of the record's fields for both ways: `at` moves over the bytes,
++ * and each call copies its field to or from them, little-endian. */
++struct link_record
++{
++    uint8_t *out;            /* saving: where to, else NULL */
++    const uint8_t *in;
++    size_t at;
++};
++
++static void record(struct link_record *state, uint64_t *value, unsigned size)
++{
++    unsigned i;
++    uint64_t v = 0;
++    for (i = 0; i < size; i++) {
++        if (state->out) {
++            state->out[state->at++] = (uint8_t)(*value >> (8 * i));
++        }
++        else {
++            v |= (uint64_t)state->in[state->at++] << (8 * i);
++        }
++    }
++    if (!state->out) {
++        *value = v;
++    }
++}
++
++static void record_u64(struct link_record *state, uint64_t *value)
++{
++    record(state, value, 8);
++}
++
++static void record_u32(struct link_record *state, uint32_t *value)
++{
++    uint64_t v = *value;
++    record(state, &v, 4);
++    *value = (uint32_t)v;
++}
++
++static void record_unsigned(struct link_record *state, unsigned *value, unsigned max)
++{
++    uint64_t v = *value;
++    record(state, &v, 4);
++    *value = v > max ? max : (unsigned)v;
++}
++
++static void record_u8(struct link_record *state, uint8_t *value)
++{
++    uint64_t v = *value;
++    record(state, &v, 1);
++    *value = (uint8_t)v;
++}
++
++static void record_bool(struct link_record *state, bool *value)
++{
++    uint64_t v = *value ? 1 : 0;
++    record(state, &v, 1);
++    *value = v != 0;
++}
++
++/* The grant isn't here: every frame starts by asking for one. */
++static void record_fields(struct link_record *state)
++{
++    unsigned i;
++    record_u64(state, &link.frame_start);
++    record_u64(state, &link.now);
++    record_u64(state, &link.promise);
++    record_u64(state, &link.last_stamp);
++    record_bool(state, &link.on_bus);
++    record_u8(state, &link.peer_sb);
++    record_bool(state, &link.peer_armed);
++    record_bool(state, &link.peer_off);
++    record_u8(state, &link.last_sb);
++    record_u8(state, &link.last_flags);
++    record_bool(state, &link.published);
++    record_u64(state, &link.last_clock);
++    record_bool(state, &link.clock_seen);
++    record_bool(state, &link.fast_seen);
++    record_bool(state, &link.master_active);
++    record_u8(state, &link.master_in);
++    record_unsigned(state, &link.master_bits, 7);
++    record_bool(state, &link.clock_ready);
++    record_bool(state, &link.clock_fast);
++    record_u64(state, &link.clock_at);
++    record_u8(state, &link.clock_sb);
++    record_bool(state, &link.clock_verdict);
++    record_u32(state, &link.transfer_number);
++    record_bool(state, &link.number_synced);
++    record_bool(state, &link.slave_active);
++    record_unsigned(state, &link.slave_bits, 7);
++    record_u64(state, &link.slave_next_bit);
++    record_u64(state, &link.slave_bit_ticks);
++    record_unsigned(state, &link.pending_count, LINK_PENDING_MAX);
++    for (i = 0; i < LINK_PENDING_MAX; i++) {
++        /* All of them, so that the record is as long whatever waits; the
++           ones past the count are 0, so that it has the same bytes. */
++        if (state->out && i >= link.pending_count) {
++            memset(&link.pending[i], 0, sizeof(link.pending[i]));
++        }
++        record_u64(state, &link.pending[i].tick);
++        record_u8(state, &link.pending[i].type);
++        record_u8(state, &link.pending[i].sb);
++        record_u8(state, &link.pending[i].flags);
++        record_u32(state, &link.pending[i].number);
++    }
++}
++
++void link_sio_save_state(uint8_t *out)
++{
++    struct link_record state = {out, NULL, 0};
++    memset(out, 0, LINK_SIO_STATE_SIZE);
++    record_fields(&state);
++}
++
++void link_sio_load_state(const uint8_t *in)
++{
++    struct link_record state = {NULL, in, 0};
++    unsigned count = 0;
++    bool on_bus;
++    record_fields(&state);
++    link.grant = RETRO_LINK_UNBOUNDED;
++    if (link.now < link.frame_start) {
++        link.now = link.frame_start;
++    }
++    /* The membership is the bus's as it stands now, cabled as it may be
++       since the state was saved. */
++    on_bus = link.on_bus;
++    link.index = link.iface.peers(link.handle, &count);
++    link.on_bus = link.index >= 0 && count == 2;
++    if (link.on_bus != on_bus) {
++        forget_peer();
++    }
++}
++
++void link_sio_state_missing(void)
++{
++    link.master_active = link.slave_active = false;
++    link.clock_seen = link.fast_seen = false;
++    forget_peer();
++}
++
+ void link_sio_run_frame(void)
+ {
+     uint64_t frame_end = link.frame_start + LINK_SIO_SPAN;
+diff --git a/libretro/link_sio.h b/libretro/link_sio.h
+index 931726a..e78dc45 100644
+--- a/libretro/link_sio.h
++++ b/libretro/link_sio.h
+@@ -30,4 +30,15 @@ void link_sio_reset(void);
+ /* retro_run while attached: one span, with the link's advances. */
+ void link_sio_run_frame(void);
+ 
++/* The port's part of a savestate, taken between two retro_runs while
++ * attached: LINK_SIO_STATE_SIZE bytes, the same on every machine. Without it
++ * a state loaded in the middle of a transfer goes on with the wire of the
++ * moment it was loaded at (rollback, a linked session's state). */
++#define LINK_SIO_STATE_SIZE 2048
++void link_sio_save_state(uint8_t *out);
++void link_sio_load_state(const uint8_t *in);
++/* A state without that part was loaded (saved with no cable): the ticks go
++ * on, what was under way on the wire goes. */
++void link_sio_state_missing(void);
++
+ #endif
