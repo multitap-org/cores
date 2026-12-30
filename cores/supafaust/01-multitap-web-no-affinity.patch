@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Multitap <cores@multitap.invalid>
+Date: Tue, 29 Dec 2026 21:30:00 -0500
+Subject: [PATCH] The web: no thread affinity
+
+Emscripten's pthreads have no pthread_getaffinity_np or
+pthread_setaffinity_np, so the web build leaves PTHREAD_AFFINITY_NP
+undefined, as Android and Apple already do. The threads still run; only
+pinning them to a CPU is gone, which a browser doesn't offer anyway.
+
+---
+diff --git a/mednafen/config.h b/mednafen/config.h
+--- a/mednafen/config.h
++++ b/mednafen/config.h
+@@ -8,7 +8,7 @@
+ #define HAVE_SEM_TIMEDWAIT 1
+ #endif
+ 
+-#if !defined(ANDROID) && !defined(__APPLE__) && !defined(__SWITCH__) && !defined(HAVE_LIBNX)
++#if !defined(ANDROID) && !defined(__APPLE__) && !defined(__SWITCH__) && !defined(HAVE_LIBNX) && !defined(__EMSCRIPTEN__)
+ #define PTHREAD_AFFINITY_NP cpu_set_t
+ #endif
+ 
+-- 
+2.43.0

@@ -5,4 +5,8 @@
 # Makefile sets for unix (Linux, Android) and win.
 set -eu
 . "$REPO_ROOT/scripts/libretro-make.sh"
+if [ "$PLATFORM" = web ]; then
+    libretro_make_web gambatte
+    exit 0
+fi
 libretro_make gambatte

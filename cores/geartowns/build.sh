@@ -5,6 +5,12 @@
 set -eu
 . "$REPO_ROOT/scripts/libretro-make.sh"
 # Android: the bundled FluidSynth logs with __android_log_print (liblog).
+if [ "$PLATFORM" = web ]; then
+    cd platforms/libretro
+    make platform=emscripten CC="$CC" CXX="$CXX" AR="$AR" -j"$JOBS"
+    cp geartowns_libretro_emscripten.bc "$OUT"
+    exit 0
+fi
 if [ "$PLATFORM" = android ]; then
     export LDFLAGS="${LDFLAGS:-} -llog"
 fi
