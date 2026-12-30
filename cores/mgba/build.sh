@@ -20,6 +20,9 @@ fi
 cmake=cmake
 if [ "$PLATFORM" = web ]; then
     cmake="emcmake cmake"
+    # mGBA builds as C99, and Emscripten's libc then hides strdup and
+    # strlcpy, which mGBA's CMake found: _GNU_SOURCE declares them.
+    export CFLAGS="$CFLAGS -D_GNU_SOURCE"
 fi
 $cmake -S . -B build-libretro -G Ninja \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
