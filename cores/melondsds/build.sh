@@ -39,7 +39,9 @@ if [ "$PLATFORM" = web ]; then
     mkdir -p build-libretro
     echo 'set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)' > build-libretro/no-shared.cmake
     cmake="emcmake cmake -DCMAKE_PROJECT_INCLUDE=$PWD/build-libretro/no-shared.cmake"
-    jit="-DENABLE_JIT=OFF -DENABLE_OPENGL=OFF -DENABLE_COMPUTE_RENDERER=OFF"
+    # HAVE_MMAP / HAVE_MMAN off: CMake finds mmap in Emscripten, but
+    # libretro-common (memmap.h) brings its own there, and the two clash.
+    jit="-DENABLE_JIT=OFF -DENABLE_OPENGL=OFF -DENABLE_COMPUTE_RENDERER=OFF -DHAVE_MMAP=OFF -DHAVE_MMAN=OFF"
 fi
 $cmake -S . -B build-libretro -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
