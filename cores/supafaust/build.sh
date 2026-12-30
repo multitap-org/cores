@@ -7,7 +7,10 @@ set -eu
 # when ANDROID is defined, as the NDK's own toolchains do. Not defined for
 # every core: libretro-common's cdrom.c doesn't build with it.
 if [ "$PLATFORM" = web ]; then
-    libretro_make_web mednafen_supafaust
+    # Its Makefile links with $(CXX) unless STATIC_LINKING=1, which here
+    # only makes the archive (it has no libretro-common to leave out).
+    make platform=emscripten STATIC_LINKING=1 fpic= CC="$CC" CXX="$CXX" AR="$AR" -j"$JOBS"
+    cp mednafen_supafaust_libretro_emscripten.bc "$OUT"
     exit 0
 fi
 if [ "$PLATFORM" = android ]; then
