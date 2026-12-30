@@ -6,6 +6,10 @@ set -eu
 # Android: its config.h leaves out pthread affinity (Bionic has none) only
 # when ANDROID is defined, as the NDK's own toolchains do. Not defined for
 # every core: libretro-common's cdrom.c doesn't build with it.
+if [ "$PLATFORM" = web ]; then
+    libretro_make_web mednafen_supafaust
+    exit 0
+fi
 if [ "$PLATFORM" = android ]; then
     export CFLAGS="$CFLAGS -DANDROID"
     export CXXFLAGS="$CXXFLAGS -DANDROID"
