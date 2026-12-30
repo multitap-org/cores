@@ -1,0 +1,405 @@
+# The cartridge's clock held by the frontend. mGBA reads the system's clock, in
+# the system's time zone, so two devices that play the same consoles (Multitap's
+# linked rollback) read other times, and so does a frame that runs again.
+# RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE (libretro_calendar.h, from
+# libretro/gambatte-libretro pull request #292) says when the clock is held:
+# then it goes on by emulated frames from the last time the frontend gave,
+# which the link's part of the state (18) carries with its zone. Nothing
+# changes in ordinary play, nor with a frontend that doesn't answer.
+
+diff --git a/include/mgba/core/interface.h b/include/mgba/core/interface.h
+index b5ffa30..921ed03 100644
+--- a/include/mgba/core/interface.h
++++ b/include/mgba/core/interface.h
+@@ -96,6 +96,11 @@ struct mRTCSource {
+ 
+ 	void (*serialize)(struct mRTCSource*, struct mStateExtdataItem*);
+ 	bool (*deserialize)(struct mRTCSource*, const struct mStateExtdataItem*);
++
++	/* The local time is utcOffset seconds from UTC, not in the system's time
++	 * zone (Multitap: a clock every device of a netplay reads alike). */
++	bool zoned;
++	int32_t utcOffset;
+ };
+ 
+ struct mImageSource {
+diff --git a/src/gba/cart/gpio.c b/src/gba/cart/gpio.c
+index 35b6f97..e12130a 100644
+--- a/src/gba/cart/gpio.c
++++ b/src/gba/cart/gpio.c
+@@ -312,7 +312,16 @@ void _rtcUpdateClock(struct GBACartridgeHardware* hw) {
+ 	t -= hw->rtc.offset;
+ 
+ 	struct tm date;
+-	localtime_r(&t, &date);
++	if (rtc && rtc->zoned) {
++		t += rtc->utcOffset;
++#ifdef _WIN32
++		gmtime_s(&date, &t);
++#else
++		gmtime_r(&t, &date);
++#endif
++	} else {
++		localtime_r(&t, &date);
++	}
+ 	hw->rtc.time[0] = _rtcBCD(date.tm_year - 100);
+ 	hw->rtc.time[1] = _rtcBCD(date.tm_mon + 1);
+ 	hw->rtc.time[2] = _rtcBCD(date.tm_mday);
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index 148bb30..68637f4 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -28,6 +28,7 @@
+ 
+ #include "libretro_core_options.h"
+ #include "link_direct_gb.h"
++#include "libretro_calendar.h"
+ #include "link_state.h"
+ #include "link_gb.h"
+ #include "link_gba.h"
+@@ -371,6 +372,78 @@ static void _reloadSettings(void) {
+ 	mCoreLoadConfig(core);
+ }
+ 
++/* The cartridge's clock (libretro_calendar.h). In ordinary play it is the
++ * system's, as always. While the frontend holds the clock (rollback netplay)
++ * it goes on from the last time the frontend gave by the frames emulated, with
++ * that time's zone: these are in the state (_linkStateClock), so every device
++ * that loads it reads the same time, and a frame run again the same second. */
++static struct retro_calendar_time_interface calendar;
++static bool calendarAvailable = false;
++static int64_t calendarSec = 0;
++static int32_t calendarUtcOffset = 0;
++static int64_t calendarGbaOffset = 0; /* how far the game's own clock is set from it */
++
++static void _calendarInit(void) {
++	memset(&calendar, 0, sizeof(calendar));
++	calendar.interface_version = RETRO_CALENDAR_TIME_INTERFACE_VERSION;
++	calendarAvailable = environCallback(RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE, &calendar) &&
++	                    calendar.interface_version >= 1 && calendar.get_current_time;
++	calendarSec = 0;
++	calendarUtcOffset = 0;
++	calendarGbaOffset = 0;
++}
++
++static bool _calendarHeld(void) {
++	return core->rtc.override == RTC_FAKE_EPOCH;
++}
++
++/* The clock at `ms` now, going on by frames (mRTCGenericSource's fake epoch,
++ * which counts from frame 0). */
++static void _calendarHoldAt(int64_t ms) {
++	core->rtc.override = RTC_FAKE_EPOCH;
++	core->rtc.value = 0;
++	int64_t frames = core->frameCounter(core);
++	core->rtc.value = ms - frames * (core->frameCycles(core) * 1000LL) / core->frequency(core);
++}
++
++/* At the start of each retro_run. */
++static void _calendarFrame(void) {
++	if (!calendarAvailable) {
++		return;
++	}
++#ifdef M_CORE_GBA
++	struct GBACartridgeHardware* hw = NULL;
++	if (core->platform(core) == mPLATFORM_GBA) {
++		hw = &((struct GBA*) core->board)->memory.hw;
++	}
++#endif
++	struct retro_calendar_time now;
++	if (calendar.get_current_time(&now) && now.sec > 0) {
++		calendarSec = now.sec;
++		calendarUtcOffset = now.utc_offset;
++#ifdef M_CORE_GBA
++		if (hw) {
++			calendarGbaOffset = hw->rtc.offset;
++		}
++#endif
++		if (_calendarHeld()) {
++			core->rtc.override = RTC_NO_OVERRIDE;
++		}
++		core->rtc.d.zoned = false;
++		return;
++	}
++	if (!_calendarHeld()) {
++		_calendarHoldAt(calendarSec * 1000LL);
++	}
++	core->rtc.d.zoned = true;
++	core->rtc.d.utcOffset = calendarUtcOffset;
++#ifdef M_CORE_GBA
++	if (hw) {
++		hw->rtc.offset = calendarGbaOffset;
++	}
++#endif
++}
++
+ static void _doDeferredSetup(void) {
+ 	// Libretro API doesn't let you know when it's done copying data into the save buffers.
+ 	// On the off-hand chance that a core actually expects its buffers to be populated when
+@@ -561,6 +634,7 @@ void retro_run(void) {
+ 	}
+ 	uint16_t keys;
+ 
++	_calendarFrame();
+ 	inputPollCallback();
+ 
+ 	bool updated = false;
+@@ -968,7 +1042,13 @@ static void _setupMaps(struct mCore* core) {
+ }
+ 
+ void retro_reset(void) {
++	/* The battery keeps the clock going; its frames count from 0 again. */
++	bool held = calendarAvailable && _calendarHeld();
++	int64_t now = held ? (int64_t) core->rtc.d.unixTime(&core->rtc.d) * 1000LL : 0;
+ 	core->reset(core);
++	if (held) {
++		_calendarHoldAt(now);
++	}
+ 	if (directAttached) {
+ 		GBDirectSIOReanchor(&directGb);
+ 	} else if (linkAttached) {
+@@ -1016,6 +1096,7 @@ static void _describeController(void) {
+ }
+ 
+ bool retro_load_game(const struct retro_game_info* game) {
++	_calendarInit();
+ 	struct VFile* rom;
+ 	if (game->data) {
+ 		data = anonymousMemoryMap(game->size);
+@@ -1206,6 +1287,26 @@ static uint32_t _linkStateKind(void) {
+ 	return core->platform(core) == mPLATFORM_GBA ? LINK_STATE_GBA : LINK_STATE_GB;
+ }
+ 
++static void _linkStateClock(struct LinkState* state) {
++	uint64_t sec = (uint64_t) calendarSec;
++	uint64_t gbaOffset = (uint64_t) calendarGbaOffset;
++	LinkStateU64(state, &sec);
++	LinkStateS32(state, &calendarUtcOffset);
++	LinkStateU64(state, &gbaOffset);
++#ifdef M_CORE_GBA
++	if (core->platform(core) == mPLATFORM_GBA) {
++		/* What a game under way with reading the time still has to read. */
++		struct GBACartridgeHardware* hw = &((struct GBA*) core->board)->memory.hw;
++		size_t i;
++		for (i = 0; i < sizeof(hw->rtc.time); ++i) {
++			LinkStateU8(state, &hw->rtc.time[i]);
++		}
++	}
++#endif
++	calendarSec = (int64_t) sec;
++	calendarGbaOffset = (int64_t) gbaOffset;
++}
++
+ static void _linkStateDriver(struct LinkState* state) {
+ 	if (directAttached) {
+ 		GBDirectSIOState(&directGb, state);
+@@ -1231,6 +1332,7 @@ static void _linkStateSave(uint8_t* out) {
+ 	memset(out, 0, LINK_STATE_HEADER_SIZE + LINK_STATE_DRIVER_SIZE);
+ 	LinkStateU32(&state, &magic);
+ 	LinkStateU32(&state, &kind);
++	_linkStateClock(&state);
+ 	_linkStateDriver(&state);
+ 	out += LINK_STATE_HEADER_SIZE + LINK_STATE_DRIVER_SIZE;
+ 	memcpy(out, linkVideo, VIDEO_BUFF_SIZE);
+@@ -1251,6 +1353,7 @@ static bool _linkStateIs(const uint8_t* in, size_t size, uint32_t* kind) {
+ 
+ static void _linkStateLoad(const uint8_t* in) {
+ 	struct LinkState state = { .in = in, .at = LINK_STATE_HEADER_SIZE };
++	_linkStateClock(&state);
+ 	_linkStateDriver(&state);
+ 	if (!directAttached) {
+ 		LinkPortStateLoaded(&linkPort);
+diff --git a/src/platform/libretro/libretro_calendar.h b/src/platform/libretro/libretro_calendar.h
+new file mode 100644
+index 0000000..607643c
+--- /dev/null
++++ b/src/platform/libretro/libretro_calendar.h
+@@ -0,0 +1,188 @@
++/* libretro_calendar.h: the calendar time interface
++ * (RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE, env 107, experimental), taken
++ * verbatim from the libretro.h of libretro/gambatte-libretro pull request #292
++ * (Davey-Hughes). Not in libretro.h yet: this file holds that part, so it can
++ * sit next to the libretro.h a project already has. Include libretro.h first.
++ *
++ * The license of libretro.h applies to this file:
++ *
++ * Copyright (C) 2010-2024 The RetroArch team
++ *
++ * Permission is hereby granted, free of charge,
++ * to any person obtaining a copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation the rights to
++ * use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++#ifndef LIBRETRO_CALENDAR_H__
++#define LIBRETRO_CALENDAR_H__
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* A libretro.h that has it wins. */
++#ifndef RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * Gets an interface for reading calendar time and the time zone.
++ *
++ * Unlike the monotonic timers of \c RETRO_ENVIRONMENT_GET_PERF_INTERFACE,
++ * this clock follows the calendar. It need not match the host's: a frontend
++ * may offset it or hold it fixed.
++ *
++ * A core that emulates a clock reads the start time once, advances it by
++ * emulated time and keeps the result in its savestates. If the game sets the
++ * clock, the core stores the difference from this clock in its own save data;
++ * the frontend's clock cannot be set.
++ *
++ * May be called from \c retro_init onwards. The function pointers stay valid
++ * until \c retro_deinit, may be called from any thread from the start of
++ * \c retro_load_game until \c retro_unload_game, and never block.
++ *
++ * @param[in,out] data <tt>struct retro_calendar_time_interface *</tt>.
++ * The core sets \c interface_version to the highest version it supports.
++ * The frontend sets it to the version it provides, which is never higher,
++ * and fills only the fields of that version.
++ * @return \c true if the frontend provided the interface.
++ * @see retro_calendar_time_interface
++ */
++#define RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE (107 | RETRO_ENVIRONMENT_EXPERIMENTAL)
++
++#define RETRO_CALENDAR_TIME_INTERFACE_VERSION 1
++
++/**
++ * A point in calendar time.
++ */
++struct retro_calendar_time
++{
++   /** UTC seconds since 1970-01-01 00:00:00, without leap seconds. */
++   int64_t sec;
++
++   /**
++    * Nanoseconds past \c sec, 0 to 999999999. Precision depends on the
++    * host; a host that has whole seconds only sets 0.
++    */
++   int32_t nsec;
++
++   /**
++    * Seconds east of UTC for the emulated local clock, DST included.
++    * Local time is \c sec + \c utc_offset read as UTC.
++    * Does not change while content is loaded.
++    */
++   int32_t utc_offset;
++};
++
++/**
++ * Gets the time at which the content was loaded.
++ *
++ * The value does not change while the content stays loaded. The core advances
++ * it by emulated time, keeps it running across \c retro_reset as a battery
++ * clock would, and keeps the result in its savestates, so netplay peers and
++ * input replays, which start from a savestate, see the same clock. After
++ * loading a savestate the core uses the clock stored in that state and does
++ * not read this again.
++ *
++ * @param[out] time Filled on success.
++ * @return \c false if no calendar time is available.
++ */
++typedef bool (RETRO_CALLCONV *retro_calendar_get_start_time_t)(
++      struct retro_calendar_time *time);
++
++/**
++ * Gets the current time on the same clock as \c get_start_time.
++ *
++ * Fails while the frontend holds the clock fixed, such as during netplay or
++ * while recording or playing an input replay.
++ * The core then advances the start time by emulated time. If this fails at
++ * load, the core does not add the time that passed between sessions.
++ *
++ * Read it at load, at reset, when writing save data, or between frames to
++ * correct drift from pausing and fast-forward. Reading it on every access to
++ * an emulated clock register breaks run-ahead.
++ *
++ * Run-ahead, preemptive frames and rewind re-run frames from a savestate
++ * without holding this clock, so a re-run frame can read a later time than
++ * the original; emulation must not depend on differences within a frame.
++ *
++ * @param[out] time Filled on success.
++ * @return \c false if the clock is held fixed or no calendar time is
++ * available.
++ */
++typedef bool (RETRO_CALLCONV *retro_calendar_get_current_time_t)(
++      struct retro_calendar_time *time);
++
++/**
++ * The time zone of the clock.
++ */
++struct retro_calendar_zone
++{
++   /**
++    * Seconds east of UTC in standard time, DST excluded. DST is in effect
++    * at a given time when that time's \c utc_offset differs from this.
++    */
++   int32_t standard_offset;
++
++   /**
++    * IANA time zone name such as "Europe/London", NUL-terminated.
++    * Empty if the frontend does not know it.
++    */
++   char name[64];
++};
++
++/**
++ * Gets the time zone of the clock.
++ *
++ * Like the start time, it does not change while the content stays loaded.
++ * Cores that emulate
++ * a time zone setting use it and keep what they use in their savestates;
++ * cores that only need local time use \c utc_offset.
++ *
++ * @param[out] zone Filled on success.
++ * @return \c false if the zone is unknown; \c true with an empty \c name
++ * when only \c standard_offset is known.
++ */
++typedef bool (RETRO_CALLCONV *retro_calendar_get_zone_t)(
++      struct retro_calendar_zone *zone);
++
++/**
++ * @see RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE
++ */
++struct retro_calendar_time_interface
++{
++   /**
++    * Set by the core to the highest version it supports, and by the
++    * frontend to the version it provides. Zero is invalid.
++    */
++   unsigned interface_version;
++
++   /** @copydoc retro_calendar_get_start_time_t */
++   retro_calendar_get_start_time_t get_start_time;
++
++   /** @copydoc retro_calendar_get_current_time_t */
++   retro_calendar_get_current_time_t get_current_time;
++
++   /** @copydoc retro_calendar_get_zone_t */
++   retro_calendar_get_zone_t get_zone;
++};
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
++
++#endif
