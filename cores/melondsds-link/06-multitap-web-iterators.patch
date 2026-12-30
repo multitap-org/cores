@@ -1,13 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Multitap <cores@multitap.invalid>
 Date: Wed, 30 Dec 2026 00:10:00 -0500
-Subject: [PATCH] Iterators that are pointers only in libstdc++
+Subject: [PATCH] The web build: libc++'s iterators, and no direct-mode Wi-Fi
 
 Emscripten's libc++ wraps std::array's and std::string_view's iterators
 (__wrap_iter), where libstdc++ and the NDK's libc++ hand out plain
 pointers. The core option lookups take the element's address (&*), and
-from_chars and the cheat tokenizer get data() pointers. Same behaviour
-everywhere; it lets the web build compile.
+from_chars and the cheat tokenizer get data() pointers.
+
+NetState::GetAdapters names melonDS::AdapterData, which exists only with
+direct-mode networking (pcap); every build had that until the web, where
+there are no shared libraries to load pcap from. It goes under the same
+#ifdef as its only use. Same behaviour everywhere else.
 
 ---
 diff --git a/src/libretro/config/config.cpp b/src/libretro/config/config.cpp
@@ -80,5 +84,45 @@ index 79025fa..7092a0a 100644
          const std::csub_match& match = (*i)[0];
          retro_assert(match.matched);
          uint32_t token = 0;
+diff --git a/src/libretro/net/net.cpp b/src/libretro/net/net.cpp
+index 0bc67e8..8e12af9 100644
+--- a/src/libretro/net/net.cpp
++++ b/src/libretro/net/net.cpp
+@@ -125,19 +125,19 @@ int MelonDsDs::NetState::RecvPacket(u8* data) noexcept
+     return _net.RecvPacket(data, 0);
+ }
+ 
++#ifdef HAVE_NETWORKING_DIRECT_MODE
+ vector<melonDS::AdapterData> MelonDsDs::NetState::GetAdapters() const noexcept
+ {
+     ZoneScopedN(TracyFunction);
+ 
+-#ifdef HAVE_NETWORKING_DIRECT_MODE
+     if (_pcap)
+     {
+         return _pcap->GetAdapters();
+     }
+-#endif
+ 
+     return {};
+ }
++#endif
+ 
+ bool operator==(const melonDS::AdapterData& lhs, const melonDS::AdapterData& rhs)
+ {
+diff --git a/src/libretro/net/net.hpp b/src/libretro/net/net.hpp
+index e61880e..754afb4 100644
+--- a/src/libretro/net/net.hpp
++++ b/src/libretro/net/net.hpp
+@@ -48,7 +48,9 @@ namespace MelonDsDs
+ 
+         int SendPacket(std::span<std::byte> data) noexcept;
+         int RecvPacket(melonDS::u8* data) noexcept;
++#ifdef HAVE_NETWORKING_DIRECT_MODE
+         [[nodiscard]] std::vector<melonDS::AdapterData> GetAdapters() const noexcept;
++#endif
+         void Apply(const CoreConfig& config) noexcept;
+         [[nodiscard]] NetworkMode GetNetworkMode() const noexcept;
+     private:
 -- 
 2.43.0
