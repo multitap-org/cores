@@ -10,8 +10,9 @@ from_chars and the cheat tokenizer get data() pointers.
 
 NetState::GetAdapters names melonDS::AdapterData, which exists only with
 direct-mode networking (pcap); every build had that until the web, where
-there are no shared libraries to load pcap from. It goes under the same
-#ifdef as its only use. Same behaviour everywhere else.
+there are no shared libraries to load pcap from. It and the formatter for
+pcap's interface flags go under the same
+#ifdef as their only uses. Same behaviour everywhere else.
 
 ---
 diff --git a/src/libretro/config/config.cpp b/src/libretro/config/config.cpp
@@ -84,6 +85,26 @@ index 79025fa..7092a0a 100644
          const std::csub_match& match = (*i)[0];
          retro_assert(match.matched);
          uint32_t token = 0;
+diff --git a/src/libretro/format.cpp b/src/libretro/format.cpp
+index 78ab324..fbd9f20 100644
+--- a/src/libretro/format.cpp
++++ b/src/libretro/format.cpp
+@@ -81,6 +81,7 @@ auto fmt::formatter<MelonDsDs::FormattedGLEnum>::format(MelonDsDs::FormattedGLEn
+ }
+ #endif
+ 
++#ifdef HAVE_NETWORKING_DIRECT_MODE
+ auto fmt::formatter<MelonDsDs::FormattedPCapFlags>::format(MelonDsDs::FormattedPCapFlags e, format_context& ctx) const -> decltype(ctx.out()) {
+     auto flags = static_cast<uint32_t>(e);
+ 
+@@ -118,6 +119,7 @@ auto fmt::formatter<MelonDsDs::FormattedPCapFlags>::format(MelonDsDs::FormattedP
+ 
+     return formatter<decltype(flagNames)>::format(flagNames, ctx);
+ }
++#endif
+ 
+ auto fmt::formatter<MelonDsDs::BiosType>::format(MelonDsDs::BiosType c, format_context& ctx) const -> decltype(ctx.out()) {
+     string_view name = "unknown";
 diff --git a/src/libretro/net/net.cpp b/src/libretro/net/net.cpp
 index 0bc67e8..8e12af9 100644
 --- a/src/libretro/net/net.cpp
