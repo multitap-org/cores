@@ -10,8 +10,8 @@ from_chars and the cheat tokenizer get data() pointers.
 
 NetState::GetAdapters names melonDS::AdapterData, which exists only with
 direct-mode networking (pcap); every build had that until the web, where
-there are no shared libraries to load pcap from. It and the formatter for
-pcap's interface flags go under the same
+there are no shared libraries to load pcap from. It, its operator== and
+the formatter for pcap's interface flags go under the same
 #ifdef as their only uses. Same behaviour everywhere else.
 
 ---
@@ -106,10 +106,10 @@ index 78ab324..fbd9f20 100644
  auto fmt::formatter<MelonDsDs::BiosType>::format(MelonDsDs::BiosType c, format_context& ctx) const -> decltype(ctx.out()) {
      string_view name = "unknown";
 diff --git a/src/libretro/net/net.cpp b/src/libretro/net/net.cpp
-index 0bc67e8..8e12af9 100644
+index 0bc67e8..2d2a8f3 100644
 --- a/src/libretro/net/net.cpp
 +++ b/src/libretro/net/net.cpp
-@@ -125,19 +125,19 @@ int MelonDsDs::NetState::RecvPacket(u8* data) noexcept
+@@ -125,20 +125,21 @@ int MelonDsDs::NetState::RecvPacket(u8* data) noexcept
      return _net.RecvPacket(data, 0);
  }
  
@@ -129,7 +129,17 @@ index 0bc67e8..8e12af9 100644
  }
 +#endif
  
++#ifdef HAVE_NETWORKING_DIRECT_MODE
  bool operator==(const melonDS::AdapterData& lhs, const melonDS::AdapterData& rhs)
+ {
+     return
+@@ -150,6 +151,7 @@ bool operator==(const melonDS::AdapterData& lhs, const melonDS::AdapterData& rhs
+         strncmp(lhs.DeviceName, rhs.DeviceName, sizeof(lhs.DeviceName)) == 0
+     ;
+ }
++#endif
+ 
+ void MelonDsDs::NetState::Apply(const CoreConfig& config) noexcept
  {
 diff --git a/src/libretro/net/net.hpp b/src/libretro/net/net.hpp
 index e61880e..754afb4 100644
