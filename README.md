@@ -15,7 +15,9 @@ before building and part of the source archive).
   core builds for when it can't build for all three, space-separated),
   `web` (the core has a web build: piccolo's Play
   builds every such core from this repository's main, no change to piccolo
-  needed; the value is the touch gamepad its page shows, `gb` or `snes`) and
+  needed; the value is the touch gamepad its page shows, `gb` or `snes`),
+  `web_heavy` (optional: `true` puts the core in Play's HEAVY category, for
+  cores too heavy for most browsers; `free=false` still wins) and
   `web_text` (optional: a key of Play's strings for the core's line on the
   start page instead of its systems).
 - `cores/<core>/*.patch`: our changes to the core (Multitap's API additions,
