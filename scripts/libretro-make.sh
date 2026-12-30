@@ -28,18 +28,21 @@ libretro_make() {
     cp "${file}_libretro.$LIB_EXT" "$OUT"
 }
 
-# libretro_make_web <file> [<makefile>]: the web build of a core with
+# libretro_make_web <file> [<makefile> [<make arguments>...]]: the web build of a core with
 # libretro's usual Makefile: its emscripten platform, as a static archive
 # (<file>_libretro_emscripten.bc, an archive all the same) piccolo links
 # into its wasm. STATIC_LINKING=0 on make's command line: with 1 these
 # Makefiles leave libretro-common's file streams and VFS out, for
 # RetroArch's own copy, and piccolo has none (as Snes9x's recipe). The
 # "link" is then an archive all the same: LD is the archiver, with no
-# link flags.
+# link flags. Any further arguments go to make as they are (a core's own
+# switches, NEED_THREADING=1 say).
 libretro_make_web() {
     file=$1
     makefile=${2:-Makefile}
+    shift
+    [ $# -gt 0 ] && shift
     make -f "$makefile" platform=emscripten STATIC_LINKING=0 fpic= \
-        CC="$CC" CXX="$CXX" AR="$AR" LD="$AR rcs" LINKOUT= LDFLAGS= LIBS= -j"$JOBS"
+        CC="$CC" CXX="$CXX" AR="$AR" LD="$AR rcs" LINKOUT= LDFLAGS= LIBS= -j"$JOBS" "$@"
     cp "${file}_libretro_emscripten.bc" "$OUT"
 }
