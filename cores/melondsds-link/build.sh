@@ -53,8 +53,10 @@ if [ "$PLATFORM" = web ]; then
     # melondsds_libretro (its suffix stays .so) and the static libraries it
     # links, members and all, in one archive.
     archives=$(find build-libretro -name 'melondsds_libretro*' -type f; find build-libretro -name '*.a' -type f ! -name 'melondsds_libretro*')
+    # retro_sleep: libretro-common leaves it to the frontend on Emscripten.
+    $CC $CFLAGS -O2 -c "$REPO_ROOT/scripts/web/retro_sleep.c" -o build-libretro/retro_sleep.o
     rm -f "$OUT"
-    $AR qcL "$OUT" $archives
+    $AR qcL "$OUT" $archives build-libretro/retro_sleep.o
     emranlib "$OUT"
     exit 0
 fi
