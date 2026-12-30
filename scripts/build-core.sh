@@ -39,7 +39,20 @@ src="$repo_root/build/src/$core-$DIST_NAME"
 rm -rf "$src"
 mkdir -p "$src"
 git -C "$src" init -q
-git -C "$src" fetch -q --depth 1 "$repo" "$commit"
+# core.cfg mirror=: the same repository on another server, for when the first
+# one doesn't answer. The commit is the same, so what gets built is too.
+mirror=$(cfg_get "$cfg" mirror)
+fetched=""
+for wait in 0 20 60; do
+    sleep "$wait"
+    for from in "$repo" $mirror; do
+        if [ -z "$fetched" ] && git -C "$src" fetch -q --depth 1 "$from" "$commit"; then
+            fetched=$from
+        fi
+    done
+    [ -z "$fetched" ] || break
+done
+[ -n "$fetched" ] || die "can't fetch $repo $commit"
 git -C "$src" checkout -q FETCH_HEAD
 
 # The libraries a core's own build would download (cores/<core>/deps.cfg:
