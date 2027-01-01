@@ -23,6 +23,10 @@ if [ "$PLATFORM" = web ]; then
     echo 'set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)' > build-libretro/no-shared.cmake
     cmake="$cmake -DCMAKE_PROJECT_INCLUDE=$PWD/build-libretro/no-shared.cmake"
 fi
+# Android: the NDK's version, or its strtof_l calls itself (see mGBA's build.sh).
+if [ "$PLATFORM" = android ]; then
+    cmake="$cmake -DANDROID_NDK_MAJOR=30"
+fi
 $cmake -S . -B build-libretro -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_LIBRETRO=ON -DBUILD_QT=OFF -DBUILD_SDL=OFF -DBUILD_SHARED=OFF -DBUILD_STATIC=OFF \
