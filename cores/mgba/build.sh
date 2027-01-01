@@ -29,6 +29,13 @@ if [ "$PLATFORM" = web ]; then
     echo 'set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)' > build-libretro/no-shared.cmake
     cmake="$cmake -DCMAKE_PROJECT_INCLUDE=$PWD/build-libretro/no-shared.cmake"
 fi
+# Android: mGBA leaves out its own strtof_l when it knows the NDK's version,
+# which our toolchain file doesn't say. In Android's headers strtof_l is another
+# name for strtof, so mGBA's (which calls strtof) called itself until the stack
+# ran out, on every game.
+if [ "$PLATFORM" = android ]; then
+    cmake="$cmake -DANDROID_NDK_MAJOR=30"
+fi
 $cmake -S . -B build-libretro -G Ninja \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_LIBRETRO=ON -DBUILD_QT=OFF -DBUILD_SDL=OFF -DBUILD_SHARED=OFF -DBUILD_STATIC=OFF \
