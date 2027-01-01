@@ -1,0 +1,168 @@
+diff --git a/src/gba/gba_system.cpp b/src/gba/gba_system.cpp
+index 5418121..0f3f756 100644
+--- a/src/gba/gba_system.cpp
++++ b/src/gba/gba_system.cpp
+@@ -1352,6 +1352,7 @@ void GbaSystem::beginRemoteMultiplayerTransfer() {
+     if (multiplayerBusy_ || remotePendingStarts_.empty() ||
+         emulatedCycles_ < remotePendingStarts_.front().startCycle)
+         return;
++    settleClocksForLink();
+     const RemoteMultiplayerStart start = remotePendingStarts_.front();
+     remotePendingStarts_.pop_front();
+     remoteActiveSequence_ = start.sequence;
+@@ -1385,6 +1386,7 @@ void GbaSystem::beginRemoteBufferedChildTransfer() {
+     if (multiplayerBusy_ || remoteChildAwaitingSend_ || !remoteLinkConnected_ ||
+         !inMultiplayerMode() || emulatedCycles_ < remoteNextChildPulseCycle_)
+         return;
++    settleClocksForLink();
+     ++remoteTransferSequence_;
+     // The matched Emerald guest can reject the real handshake when its last
+     // discovery count differs. Repeat the already observed parent handshake
+@@ -2111,6 +2113,7 @@ void GbaSystem::applyPendingRemoteWord() {
+         });
+     if (pending == remotePendingWords_.end())
+         return;
++    settleClocksForLink();
+     multiplayerWords_[1] = pending->word;
+     remotePendingWords_.erase(pending);
+     remotePeerWordReady_ = true;
+@@ -4189,6 +4192,24 @@ uint32_t GbaSystem::haltFastForwardCycles() const {
+     if (audioEdge < nearest)
+         nearest = audioEdge;
+ 
++    // Remote link: runFrame() looks at the link between steps, by the guest's
++    // clock (emulatedCycles_). Packets only arrive when it polls, so between
++    // polls nothing new can be due: only what is already queued counts.
++    if (remoteLinkEnabled_) {
++        // The local clock ended and the peer's word is still on its way.
++        if (multiplayerBusy_ && multiplayerCycles_ == 0)
++            return 1;
++        // A cycle at which a transfer starts, still ahead.
++        const auto stopBefore = [this, &nearest](uint64_t start) {
++            if (start > emulatedCycles_ && start - emulatedCycles_ < nearest)
++                nearest = static_cast<uint32_t>(start - emulatedCycles_);
++        };
++        if (!remotePendingStarts_.empty())
++            stopBefore(remotePendingStarts_.front().startCycle);
++        if (remoteBufferedProtocolActive_ && remoteLinkChild_)
++            stopBefore(remoteNextChildPulseCycle_);
++    }
++
+     uint32_t jump = nearest > 1 ? nearest - 1 : 1;
+     // Do not overshoot the frontend frame boundary: runFrame accounting
+     // discards overshoot, which would drift guest time and audio sample
+@@ -4301,6 +4322,15 @@ void GbaSystem::flushPendingTick() const {
+     recomputeDeadlines(0);
+ }
+ 
++// Before runFrame() lets the link read or change this system between steps (a
++// poll, a transfer starting, a word arriving): the deferred cycles run first,
++// as if every instruction had ticked, and the deadlines are looked up again
++// after what the link did.
++void GbaSystem::settleClocksForLink() {
++    flushPendingTick();
++    schedulerDirty_ = true;
++}
++
+ void GbaSystem::maybeFlushBeforeBusAccess(uint32_t address,
+                                           bool isWrite) const {
+     // Observable regions: IO, palette/VRAM/OAM (scanline flush), EEPROM and
+@@ -4359,11 +4389,10 @@ Arm7Tdmi::StepResult GbaSystem::stepCpu() {
+         }
+     }
+     // Halt fast-forward: skip the event-free waiting stretch in one tick.
+-    // Disabled while any link transport is active so network polling,
+-    // remote stall checkpoints and linked-frame interleaving keep their
+-    // exact one-cycle cadence.
+-    if (cpu_.halted() && cpu_.fault().empty() && !linkPeer_ &&
+-        !remoteLinkEnabled_ && !remoteRfuEnabled_) {
++    // Disabled while two systems are interleaved here (linkPeer_). With a
++    // remote link it stops before the link's own events too: see
++    // haltFastForwardCycles().
++    if (cpu_.halted() && cpu_.fault().empty() && !linkPeer_) {
+         flushPendingTick();
+         const uint32_t cycles = haltFastForwardCycles();
+         tick(cycles);
+@@ -4377,12 +4406,26 @@ Arm7Tdmi::StepResult GbaSystem::stepCpu() {
+         emulatedCycles_ += result.cycles;
+         static const bool schedulerDisabled =
+             std::getenv("LOTUSGBA_DISABLE_EVENT_SCHEDULER") != nullptr;
+-        if (schedulerDisabled || linkPeer_ || remoteLinkEnabled_ ||
+-            remoteRfuEnabled_) {
+-            // Link checkpoints keep the exact per-instruction cadence.
++        if (schedulerDisabled || linkPeer_) {
++            // Interleaved systems keep the exact per-instruction cadence.
+             flushPendingTick();
+             tick(result.cycles);
+             recomputeDeadlines(0);
++        } else if (remoteLinkEnabled_ || remoteRfuEnabled_) {
++            // A remote link looks at the clocks only in runFrame(), after
++            // settleClocksForLink(), and in the events tick() runs. An event
++            // gets this instruction's cycles alone, as with one tick per
++            // instruction: activateRemoteBufferedProtocol() reads frameCycle_
++            // inside one.
++            if (schedulerDirty_)
++                recomputeDeadlines(pendingTickCycles_);
++            if (pendingTickCycles_ + result.cycles >= cyclesUntilEvent_) {
++                flushPendingTick();
++                tick(result.cycles);
++                recomputeDeadlines(0);
++            } else {
++                pendingTickCycles_ += result.cycles;
++            }
+         } else {
+             pendingTickCycles_ += result.cycles;
+             if (schedulerDirty_)
+@@ -4412,11 +4455,13 @@ GbaSystem::FrameResult GbaSystem::runFrame() {
+             // A receive callback can disconnect and clear the installed pump.
+             // Keep this invocation alive and re-check state after it returns.
+             const auto pump = rfuPump ? rfuNetworkPump_ : remoteEventPump_;
++            settleClocksForLink();
+             pump();
+             servicePendingEmeraldRfuTransmit();
+         }
+         if (remoteLinkEnabled_ && remoteBufferedProtocolRequested_ &&
+             !servicePendingRemoteDataBlock()) {
++            flushPendingTick();
+             remoteFrameStalled_ = true;
+             return {true, elapsed};
+         }
+@@ -4438,6 +4483,7 @@ GbaSystem::FrameResult GbaSystem::runFrame() {
+         // a receive word or completion IRQ.
+         if (remoteLinkEnabled_ && multiplayerBusy_ &&
+             multiplayerCycles_ == 0 && !remotePeerWordReady_) {
++            settleClocksForLink();
+             if (remoteEventPump_)
+                 remoteEventPump_();
+         }
+@@ -4471,15 +4517,18 @@ GbaSystem::FrameResult GbaSystem::runFrame() {
+                 // is waiting for its real peer word. The frontend can present
+                 // the current frame again while polling the network on its
+                 // next run; the guest resumes as soon as the word arrives.
++                flushPendingTick();
+                 remoteFrameStalled_ = true;
+                 return {true, elapsed};
+             }
+             if (shouldPaceRemoteFrame()) {
++                flushPendingTick();
+                 remoteFrameStalled_ = true;
+                 return {true, elapsed};
+             }
+         }
+         if (remoteChecksActive && shouldPaceRemoteFrame()) {
++            flushPendingTick();
+             remoteFrameStalled_ = true;
+             return {true, elapsed};
+         }
+diff --git a/src/gba/include/gba_system.hpp b/src/gba/include/gba_system.hpp
+index 21b6efe..021254f 100644
+--- a/src/gba/include/gba_system.hpp
++++ b/src/gba/include/gba_system.hpp
+@@ -389,6 +389,7 @@ private:
+     void setDeadlineSlot(size_t slot, uint32_t distance) const;
+     void recomputeDeadlines(uint32_t elapsedPending) const;
+     void flushPendingTick() const;
++    void settleClocksForLink();
+     void maybeFlushBeforeBusAccess(uint32_t address, bool isWrite) const;
+     void schedulerFrameBoundaryCheck() const;
+     void tickTimers(uint32_t cycles);
